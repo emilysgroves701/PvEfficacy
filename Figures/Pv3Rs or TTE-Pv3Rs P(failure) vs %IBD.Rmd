@@ -1,0 +1,527 @@
+---
+title: "Pv3Rs or TTE-Pv3Rs P(failure) vs. %IBD"
+author: "Emily Groves"
+date: "2026-08-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Because Figure files need a name without "%"
+knitr::opts_chunk$set(fig.path = "Pv3Rs_or_TTE-Pv3Rs_Pfailure_vs_pctIBD_files/figure-html/")
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+load("../RData/Genetic_data/OPRA_day0_rec1_IBD.RData")
+load("../RData/Genetic_data/IE_day0_rec1_IBD_sitePAFs.RData")
+
+```
+
+# OPRA
+
+```{r}
+
+# Plot Pv3Rs-only P(failure) vs. %IBD with its 95%CI
+
+#----------------------------
+# 1) Prepare data
+#----------------------------
+plot_OPRA_day0_rec1_IBD_mod <- OPRA_day0_rec1_IBD %>%
+  mutate(
+    PQ_group = factor(
+      PQ,
+      levels = c(0, 1),
+      labels = c("No primaquine", "Low-dose primaquine")
+    )
+  ) %>%
+  filter(
+    !is.na(Pv3Rs_only_prob_L),
+    !is.na(IBD_estimate),
+    !is.na(CI_lower),
+    !is.na(CI_upper)
+  )
+
+#----------------------------
+# 2) Helper function for each panel
+#----------------------------
+make_ibd_pfailure_plot <- function(df, panel_title) {
+  ggplot(
+    df,
+    aes(
+      x = IBD_estimate,
+      y = Pv3Rs_only_prob_L
+    )
+  ) +
+    geom_errorbarh(
+      aes(xmin = CI_lower, xmax = CI_upper),
+      height = 0.02,
+      linewidth = 0.7,
+      alpha = 0.5,
+      colour = "#377EB8"
+    ) +
+    geom_point(
+      size = 2,
+      alpha = 0.5,
+      colour = "#377EB8"
+    ) +
+    scale_x_continuous(
+      name = "%IBD estimate (95%CI)",
+      breaks = seq(0, 1, by = 0.1)
+    ) +
+    scale_y_continuous(
+      name = "Pv3Rs-only probability of treatment failure",
+      breaks = seq(0, 1, by = 0.1)
+    ) +
+    coord_cartesian(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(title = panel_title) +
+    theme_bw(base_size = 14) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0),
+      plot.margin = margin(8, 8, 8, 8)
+    )
+}
+
+#----------------------------
+# 3) Make the two panels
+#----------------------------
+OPRA_p_no_pq <- plot_OPRA_day0_rec1_IBD_mod %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_ibd_pfailure_plot("No primaquine")
+
+OPRA_p_pq <- plot_OPRA_day0_rec1_IBD_mod %>%
+  filter(PQ_group == "Low-dose primaquine") %>%
+  make_ibd_pfailure_plot("Low-dose primaquine")
+
+#----------------------------
+# 4) Stack them and add the panel label a
+#----------------------------
+OPRA_combined_plot <- plot_grid(
+  OPRA_p_no_pq,
+  OPRA_p_pq,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 1)
+)
+
+OPRA_final_plot <- ggdraw(OPRA_combined_plot) +
+  draw_label(
+    "a",
+    x = 0.01, y = 0.99,
+    hjust = 0, vjust = 1,
+    fontface = "bold",
+    size = 16
+  )
+
+OPRA_final_plot
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_Pv3Rs_Pfailure_vs_IBD.png", plot = OPRA_final_plot, width = 6.5, height = 9, dpi = 300, bg = "white")
+
+```
+
+# Create it as one overall figure, incorporating both OPRA (a) and IE (b)
+
+```{r}
+
+#----------------------------
+# Helper function
+#----------------------------
+make_ibd_pfailure_plot <- function(df, prob_col, panel_title,
+                                   show_x_title = FALSE,
+                                   show_y_title = TRUE) {
+  ggplot(
+    df,
+    aes(
+      x = IBD_estimate_pct,
+      y = .data[[prob_col]]
+    )
+  ) +
+    geom_errorbarh(
+      aes(xmin = CI_lower_pct, xmax = CI_upper_pct),
+      height = 0.02,
+      linewidth = 0.7,
+      alpha = 0.5,
+      colour = "#377EB8"
+    ) +
+    geom_point(
+      size = 2,
+      alpha = 0.5,
+      colour = "#377EB8"
+    ) +
+    scale_x_continuous(
+      name = if (show_x_title) "%IBD estimate (95%CI)" else NULL,
+      limits = c(0, 100),
+      breaks = seq(0, 100, by = 10)
+    ) +
+    scale_y_continuous(
+      name = if (show_y_title) "Pv3Rs-only probability of treatment failure" else NULL,
+      limits = c(0, 1),
+      breaks = seq(0, 1, by = 0.1)
+    ) +
+    coord_cartesian(xlim = c(0, 100), ylim = c(0, 1)) +
+    labs(title = panel_title) +
+    theme_bw(base_size = 14) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0),
+      plot.title.position = "panel",
+      plot.margin = margin(8, 8, 8, 8)
+    )
+}
+
+#----------------------------
+# OPRA data
+#----------------------------
+opra_plot_df <- OPRA_day0_rec1_IBD %>%
+  mutate(
+    PQ_group = factor(
+      PQ,
+      levels = c(0, 1),
+      labels = c("No primaquine", "Low-dose primaquine")
+    ),
+    IBD_estimate_pct = IBD_estimate * 100,
+    CI_lower_pct = CI_lower * 100,
+    CI_upper_pct = CI_upper * 100
+  ) %>%
+  filter(
+    !is.na(Pv3Rs_only_prob_L),
+    !is.na(IBD_estimate_pct),
+    !is.na(CI_lower_pct),
+    !is.na(CI_upper_pct)
+  )
+
+opra_no_pq <- opra_plot_df %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_ibd_pfailure_plot(
+    prob_col = "Pv3Rs_only_prob_L",
+    panel_title = "No primaquine",
+    show_x_title = FALSE,
+    show_y_title = TRUE
+  )
+
+opra_low_pq <- opra_plot_df %>%
+  filter(PQ_group == "Low-dose primaquine") %>%
+  make_ibd_pfailure_plot(
+    prob_col = "Pv3Rs_only_prob_L",
+    panel_title = "Low-dose primaquine",
+    show_x_title = TRUE,
+    show_y_title = TRUE
+  )
+
+#----------------------------
+# IE data
+#----------------------------
+ie_plot_df <- IE_day0_rec1_IBD_sitePAFs %>%
+  mutate(
+    PQ_group = factor(
+      PQ,
+      levels = c(0, 1),
+      labels = c("No primaquine", "High-dose primaquine")
+    ),
+    IBD_estimate_pct = IBD_estimate * 100,
+    CI_lower_pct = CI_lower * 100,
+    CI_upper_pct = CI_upper * 100
+  ) %>%
+  filter(
+    !is.na(Pv3Rs_only_prob_L_sitePAFs),
+    !is.na(IBD_estimate_pct),
+    !is.na(CI_lower_pct),
+    !is.na(CI_upper_pct)
+  )
+
+ie_no_pq <- ie_plot_df %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_ibd_pfailure_plot(
+    prob_col = "Pv3Rs_only_prob_L_sitePAFs",
+    panel_title = "No primaquine",
+    show_x_title = FALSE,
+    show_y_title = FALSE
+  )
+
+ie_high_pq <- ie_plot_df %>%
+  filter(PQ_group == "High-dose primaquine") %>%
+  make_ibd_pfailure_plot(
+    prob_col = "Pv3Rs_only_prob_L_sitePAFs",
+    panel_title = "High-dose primaquine",
+    show_x_title = TRUE,
+    show_y_title = FALSE
+  )
+
+#----------------------------
+# Stack within each trial
+#----------------------------
+opra_col <- plot_grid(
+  opra_no_pq,
+  opra_low_pq,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 1)
+)
+
+ie_col <- plot_grid(
+  ie_no_pq,
+  ie_high_pq,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 1)
+)
+
+#----------------------------
+# Add column labels a and b
+#----------------------------
+opra_col_labeled <- ggdraw(opra_col) +
+  draw_label(
+    "a",
+    x = 0.01, y = 0.99,
+    hjust = 0, vjust = 1,
+    fontface = "bold",
+    size = 16
+  )
+
+ie_col_labeled <- ggdraw(ie_col) +
+  draw_label(
+    "b",
+    x = 0.01, y = 0.99,
+    hjust = 0, vjust = 1,
+    fontface = "bold",
+    size = 16
+  )
+
+#----------------------------
+# Final 2 x 2 figure
+# OPRA left, IE right
+#----------------------------
+final_plot <- plot_grid(
+  opra_col_labeled,
+  NULL,
+  ie_col_labeled,
+  nrow = 1,
+  rel_widths = c(1, 0.08, 1)
+)
+
+final_plot
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_Pv3Rs_Pfailure_vs_IBD.png", plot = final_plot, width = 12, height = 10, dpi = 300, bg = "white")
+
+```
+
+# Now create an analogous plot but using TTE-Pv3Rs P(failure) vs. %IBD
+# Only for the first recs for which we have a TTE-Pv3Rs output (i.e. ignoring the first recs that were not genotyped, didn't pass bioinformatics filtering, or too computationally complex for Pv3Rs)
+
+```{r}
+
+#===========================================================
+# TTE-Pv3Rs P(failure) vs. %IBD (95%CI)
+# Combined OPRA (a) and IMPROV Ethiopia (b)
+#===========================================================
+
+#----------------------------
+# Helper function
+#----------------------------
+make_ibd_pfailure_plot_TTEPv3Rs <- function(df, prob_col, panel_title,
+                                            show_x_title = FALSE,
+                                            show_y_title = TRUE) {
+  ggplot(
+    df,
+    aes(
+      x = IBD_estimate_pct,
+      y = .data[[prob_col]]
+    )
+  ) +
+    geom_errorbarh(
+      aes(xmin = CI_lower_pct, xmax = CI_upper_pct),
+      height = 0.02,
+      linewidth = 0.7,
+      alpha = 0.5,
+      colour = "#009E73"
+    ) +
+    geom_point(
+      size = 2,
+      alpha = 0.5,
+      colour = "#009E73"
+    ) +
+    scale_x_continuous(
+      name = if (show_x_title) "%IBD estimate (95%CI)" else NULL,
+      limits = c(0, 100),
+      breaks = seq(0, 100, by = 10)
+    ) +
+    scale_y_continuous(
+      name = if (show_y_title) "TTE-Pv3Rs probability of treatment failure" else NULL,
+      limits = c(0, 1),
+      breaks = seq(0, 1, by = 0.1)
+    ) +
+    coord_cartesian(xlim = c(0, 100), ylim = c(0, 1)) +
+    labs(title = panel_title) +
+    theme_bw(base_size = 14) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0),
+      plot.title.position = "panel",
+      plot.margin = margin(8, 8, 8, 8)
+    )
+}
+
+#----------------------------
+# OPRA data
+#----------------------------
+opra_plot_df_TTEPv3Rs <- OPRA_day0_rec1_IBD %>%
+  mutate(
+    PQ_group = factor(
+      PQ,
+      levels = c(0, 1),
+      labels = c("No primaquine", "Low-dose primaquine")
+    ),
+    IBD_estimate_pct = IBD_estimate * 100,
+    CI_lower_pct = CI_lower * 100,
+    CI_upper_pct = CI_upper * 100
+  ) %>%
+  filter(
+    !is.na(Pv3Rs_ttoe_prob_L),
+    !is.na(IBD_estimate_pct),
+    !is.na(CI_lower_pct),
+    !is.na(CI_upper_pct)
+  )
+
+opra_no_pq_TTEPv3Rs <- opra_plot_df_TTEPv3Rs %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_ibd_pfailure_plot_TTEPv3Rs(
+    prob_col = "Pv3Rs_ttoe_prob_L",
+    panel_title = "No primaquine",
+    show_x_title = FALSE,
+    show_y_title = TRUE
+  )
+
+opra_low_pq_TTEPv3Rs <- opra_plot_df_TTEPv3Rs %>%
+  filter(PQ_group == "Low-dose primaquine") %>%
+  make_ibd_pfailure_plot_TTEPv3Rs(
+    prob_col = "Pv3Rs_ttoe_prob_L",
+    panel_title = "Low-dose primaquine",
+    show_x_title = TRUE,
+    show_y_title = TRUE
+  )
+
+#----------------------------
+# IE data
+#----------------------------
+ie_plot_df_TTEPv3Rs <- IE_day0_rec1_IBD_sitePAFs %>%
+  mutate(
+    PQ_group = factor(
+      PQ,
+      levels = c(0, 1),
+      labels = c("No primaquine", "High-dose primaquine")
+    ),
+    IBD_estimate_pct = IBD_estimate * 100,
+    CI_lower_pct = CI_lower * 100,
+    CI_upper_pct = CI_upper * 100
+  ) %>%
+  filter(
+    !is.na(Pv3Rs_ttoe_prob_L_sitePAFs),
+    !is.na(IBD_estimate_pct),
+    !is.na(CI_lower_pct),
+    !is.na(CI_upper_pct)
+  )
+
+ie_no_pq_TTEPv3Rs <- ie_plot_df_TTEPv3Rs %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_ibd_pfailure_plot_TTEPv3Rs(
+    prob_col = "Pv3Rs_ttoe_prob_L_sitePAFs",
+    panel_title = "No primaquine",
+    show_x_title = FALSE,
+    show_y_title = FALSE
+  )
+
+ie_high_pq_TTEPv3Rs <- ie_plot_df_TTEPv3Rs %>%
+  filter(PQ_group == "High-dose primaquine") %>%
+  make_ibd_pfailure_plot_TTEPv3Rs(
+    prob_col = "Pv3Rs_ttoe_prob_L_sitePAFs",
+    panel_title = "High-dose primaquine",
+    show_x_title = TRUE,
+    show_y_title = FALSE
+  )
+
+#----------------------------
+# Stack within each trial
+#----------------------------
+opra_col_TTEPv3Rs <- plot_grid(
+  opra_no_pq_TTEPv3Rs,
+  opra_low_pq_TTEPv3Rs,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 1)
+)
+
+ie_col_TTEPv3Rs <- plot_grid(
+  ie_no_pq_TTEPv3Rs,
+  ie_high_pq_TTEPv3Rs,
+  ncol = 1,
+  align = "v",
+  rel_heights = c(1, 1)
+)
+
+#----------------------------
+# Add column labels a and b
+#----------------------------
+opra_col_labeled_TTEPv3Rs <- ggdraw(opra_col_TTEPv3Rs) +
+  draw_label(
+    "a",
+    x = 0.01, y = 0.99,
+    hjust = 0, vjust = 1,
+    fontface = "bold",
+    size = 16
+  )
+
+ie_col_labeled_TTEPv3Rs <- ggdraw(ie_col_TTEPv3Rs) +
+  draw_label(
+    "b",
+    x = 0.01, y = 0.99,
+    hjust = 0, vjust = 1,
+    fontface = "bold",
+    size = 16
+  )
+
+#----------------------------
+# Final 2 x 2 figure
+# OPRA left, IE right
+#----------------------------
+final_plot_TTEPv3Rs <- plot_grid(
+  opra_col_labeled_TTEPv3Rs,
+  NULL,
+  ie_col_labeled_TTEPv3Rs,
+  nrow = 1,
+  rel_widths = c(1, 0.08, 1)
+)
+
+final_plot_TTEPv3Rs
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_TTEPv3Rs_Pfailure_vs_IBD.png", plot = final_plot_TTEPv3Rs, width = 12, height = 10, dpi = 300, bg = "white")
+
+```

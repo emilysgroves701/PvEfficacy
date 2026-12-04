@@ -1,0 +1,1512 @@
+---
+title: "CIR_Analysis_OPRA_IE_firstevent_bootstrap_sens_analysis"
+author: "Emily Groves"
+date: "2026-09-03"
+output: html_document
+---
+
+
+### Compute reinfection-adjusted CIR of treatment failure using:
+###   - TTE P(failure) only       Missing genetic output: use TTE prior
+###   - Pv3Rs P(failure) only     Missing genetic output: mean Pv3Rs P(failure) for non-missing first recs in that treatment group
+###   - TTE-Pv3Rs P(failure) unless TTE-Pv3Rs P(failure)<0.5 and IBD>=q95 of the IBD day-day0 distribution or we have a missing TTE-Pv3Rs P(failure)      In either case: use TTE prior
+
+###   - N.B. already have TTE-Pv3Rs P(failure) with TTE prior for missing genetic output as the main result
+
+
+### Overview of the workflow:
+- Load packages and data, then create the pooled working dataset with a study column preserved.
+- Make sure have all probabilities loaded that are needed
+- Define the analysis groups so we have four groups in total:
+OPRA No primaquine, OPRA Low-dose primaquine, IE No primaquine, IE High-dose primaquine.
+    - build the weighted patient-level dataset separately by study and treatment group
+    - calculate the weighted CIR curves
+    - derive the bootstrap 95% CIs by resampling patients within each study-treatment group 200 times
+    - summarise the bootstrap curves into pointwise 2.5th and 97.5th percentiles (but keep the main curve as the one generated from the original data)
+- Extract the 360-day CIR values and print the summary sentences.
+
+
+
+# Preparation
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+
+
+# Load the relevant data
+#   - Load the final patient-level Kaplan-Meier survival analysis data for each study (OPRA and IE)
+load("../RData/CIR_analysis/OPRA_KM_analysis_for_pooling.RData")
+load("../RData/CIR_analysis/IE_sitePAFs_KM_analysis_for_pooling.RData")
+
+# OPRA
+load("../RData/Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods.RData")
+load("../RData/TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData")
+
+# IMPROV Ethiopia
+load("../RData/Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods.RData")
+load("../RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData")
+
+```
+
+# If the following variables are missing in Pv3Rs_probs_firstevent_allmethods, replace them from MOD0_theta_estimates
+
+```{r}
+
+# Relapse_mean_theta
+# ReInfection_mean_theta
+# dayofobs
+# Relapse_025_theta
+# Relapse_975_theta
+
+
+fill_missing_by_patientid <- function(main_df, mod0_df) {
+
+  mod0_small <- mod0_df %>%
+    distinct(patientid, .keep_all = TRUE) %>%
+    transmute(
+      patientid,
+      Relapse_mean_theta,
+      ReInfection_mean_theta,
+      dayofobs = Time_to_event,
+      Relapse_025_theta,
+      Relapse_975_theta
+    )
+
+  out <- main_df %>%
+    left_join(mod0_small, by = "patientid", suffix = c("", "_mod0")) %>%
+    mutate(
+      Relapse_mean_theta      = coalesce(Relapse_mean_theta, Relapse_mean_theta_mod0),
+      ReInfection_mean_theta  = coalesce(ReInfection_mean_theta, ReInfection_mean_theta_mod0),
+      dayofobs                = coalesce(dayofobs, dayofobs_mod0),
+      Relapse_025_theta       = coalesce(Relapse_025_theta, Relapse_025_theta_mod0),
+      Relapse_975_theta       = coalesce(Relapse_975_theta, Relapse_975_theta_mod0)
+    ) %>%
+    select(-ends_with("_mod0"))
+
+  out
+}
+
+# OPRA
+OPRA_Pv3Rs_probs_firstevent_allmethods <-
+  fill_missing_by_patientid(
+    OPRA_Pv3Rs_probs_firstevent_allmethods,
+    Mod0_ThetaEstimates_OPRA_firstevent
+  )
+
+# IE
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <-
+  fill_missing_by_patientid(
+    IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods,
+    Mod0_ThetaEstimates_IE_firstevent
+  )
+
+```
+
+# For each of the KM analysis datasets (for OPRA and IE):
+# - merge in the Pv3Rs-only P(failure) and IBD estimates
+# - drop the final_prob_failure variable
+
+```{r}
+
+# OPRA
+OPRA_KM_analysis_for_pooling <- OPRA_KM_analysis_for_pooling %>%
+  select(-final_prob_failure) %>%
+  left_join(
+    OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+      select(patientid, Episode_Identifier, Pv3Rs_only_prob_L, IBD_estimate),
+    by = c("patientid", "Episode_Identifier")
+  )
+
+# IE
+IE_sitePAFs_KM_analysis_for_pooling <- IE_sitePAFs_KM_analysis_for_pooling %>%
+  select(-final_prob_failure) %>%
+  left_join(
+    IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+      select(patientid, Episode_Identifier, Pv3Rs_only_prob_L_sitePAFs, IBD_estimate),
+    by = c("patientid", "Episode_Identifier")
+  )
+
+```
+
+# Append the two datasets - OPRA and IE
+# - and define the analysis groups
+
+```{r}
+
+# Append the two datasets
+OPRA_IE_sitePAFs_KM_analysis_pooled <- bind_rows(
+  OPRA_KM_analysis_for_pooling,
+  IE_sitePAFs_KM_analysis_for_pooling
+)
+
+# Check study and treatment arm groups are correct
+table(OPRA_IE_sitePAFs_KM_analysis_pooled$study, OPRA_IE_sitePAFs_KM_analysis_pooled$PQ)
+
+# Define analysis groups:
+#   - OPRA no PQ
+#   - OPRA low-dose PQ
+#   - IE no PQ
+#   - IE high-dose PQ
+OPRA_IE_sitePAFs_KM_analysis_pooled <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+  analysis_group = case_when(
+    study == "OPRA" & PQ == "No primaquine" ~ "OPRA - No primaquine",
+    study == "OPRA" & PQ == "Low-dose primaquine" ~ "OPRA - Low-dose primaquine",
+    study == "IE"   & PQ == "No primaquine" ~ "IE - No primaquine",
+    study == "IE"   & PQ == "High-dose primaquine" ~ "IE - High-dose primaquine",
+    TRUE ~ NA_character_
+    )
+  )
+
+# Check analysis groupings are correct
+table(OPRA_IE_sitePAFs_KM_analysis_pooled$analysis_group, useNA = "ifany")
+
+# Determine Rx group sizes
+N_by_group <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  count(analysis_group, name = "N")
+
+```
+
+# Work out the mean P(failure) among first recs with a non-missing Pv3Rs output in each treatment group using:
+#   - TTE-Pv3Rs P(failure)
+#   - Pv3Rs-only P(failure)
+
+```{r}
+
+OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    TTE_Pv3Rs_prob = case_when(
+      study == "OPRA" ~ Pv3Rs_ttoe_prob_L,
+      study == "IE"   ~ Pv3Rs_ttoe_prob_L_sitePAFs
+    ),
+    Pv3Rs_only_prob = case_when(
+      study == "OPRA" ~ Pv3Rs_only_prob_L,
+      study == "IE"   ~ Pv3Rs_only_prob_L_sitePAFs
+    )
+  ) %>%
+  group_by(analysis_group) %>%
+  summarise(
+    N_total = sum(event == 1, na.rm = TRUE),
+    N_nonmissing = sum(event == 1 & !is.na(TTE_Pv3Rs_prob)),
+    mean_TTE_Pv3Rs = mean(
+      TTE_Pv3Rs_prob[event == 1],
+      na.rm = TRUE
+    ),
+    mean_Pv3Rs_only = mean(
+      Pv3Rs_only_prob[event == 1 & !is.na(TTE_Pv3Rs_prob)],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  purrr::pwalk(
+    function(analysis_group, N_total, N_nonmissing,
+             mean_TTE_Pv3Rs, mean_Pv3Rs_only) {
+
+      writeLines(
+        paste0(
+          "Of ", N_total, " first recurrences in ",
+          analysis_group, ", ", N_nonmissing,
+          " had a non-missing TTE-Pv3Rs output and had a mean ",
+          "TTE-Pv3Rs P(failure) of ",
+          sprintf("%.3f", mean_TTE_Pv3Rs), "."
+        )
+      )
+
+      writeLines(
+        paste0(
+          "Of ", N_total, " first recurrences in ",
+          analysis_group, ", ", N_nonmissing,
+          " had a non-missing TTE-Pv3Rs output and had a mean ",
+          "Pv3Rs-only P(failure) of ",
+          sprintf("%.3f", mean_Pv3Rs_only), "."
+        )
+      )
+    }
+  )
+
+```
+
+###
+### TTE-only analysis where missing genetic output = TTE prior
+###
+
+# - make a weighted KM dataset where the TTE P(failure) is the final_prob_failure for all first recs
+
+```{r}
+
+# Create new KM dataset object and create the final failure probability
+OPRA_IE_sitePAFs_KM_analysis_pooled_TTE <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    final_prob_failure = if_else(
+      event == 1,
+      Relapse_mean_theta,
+      0
+    )
+  )
+
+
+# Weighted K-M analysis - weight each first Pv recurrence by its P(failure)
+#   - patients remain as whole integer counts
+#   - we censor at the time of loss to follow-up or at a Pf recurrence if this is the first event
+OPRA_IE_sitePAFs_KM_weighted_TTE <- OPRA_IE_sitePAFs_KM_analysis_pooled_TTE %>%
+  mutate(
+    event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+  ) %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    Pv_failure   = sum(event_wt, na.rm = TRUE),
+    Events_count = sum(Censored == 0, na.rm = TRUE),
+    Censored     = sum(Censored == 1, na.rm = TRUE),
+    .groups      = "drop"
+  ) %>%
+  left_join(N_by_group, by = "analysis_group") %>%
+  group_by(analysis_group) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+    Begin_Total = N - Exit_prior,
+    Pr_Pv_failure = Pv_failure / Begin_Total,
+    Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+    Survival = cumprod(replace_na(Pr_no_Pv_failure, 1))
+  ) %>%
+  ungroup()
+
+
+# Add baseline rows (for day 0 per treatment/analysis group)
+baseline_rows <- N_by_group %>%
+  mutate(
+    dayofobs = 0,
+    Pv_failure = 0,
+    Censored = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    Exit_prior = 0
+  )
+
+OPRA_IE_sitePAFs_KM_weighted_TTE <- bind_rows(baseline_rows, OPRA_IE_sitePAFs_KM_weighted_TTE) %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Generate boostrap 95%CI for the weighted curves
+#   - N.B. currently I do bootstrap resampling of patients with replacement within each study-specific treatment group such that the no. of patients in each study-specific treatment group remains the same
+
+```{r}
+
+# Create 200 bootstrap weighted CIR curves, resampling patients within each study-treatment group and recalculating the weighted curve each time
+
+# Helper: calculate weighted CIR for one dataset
+calc_weighted_cir <- function(dat) {
+  N <- nrow(dat) # because a single patient can appear more than once with bootstrap resampling with replacement
+
+  weighted <- dat %>%
+    mutate(
+      event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+    ) %>%
+    group_by(analysis_group, dayofobs) %>%
+    summarise(
+      Pv_failure   = sum(event_wt, na.rm = TRUE),
+      Events_count = sum(Censored == 0, na.rm = TRUE),
+      Censored     = sum(Censored == 1, na.rm = TRUE),
+      .groups      = "drop"
+    ) %>%
+    arrange(dayofobs) %>%
+    mutate(
+      Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+      Begin_Total = N - Exit_prior,
+      Pr_Pv_failure = Pv_failure / Begin_Total,
+      Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+      Survival = cumprod(replace_na(Pr_no_Pv_failure, 1)),
+      CIR = 1 - Survival
+    )
+
+  baseline <- tibble(
+    analysis_group = unique(dat$analysis_group),
+    dayofobs = 0,
+    Pv_failure = 0,
+    Events_count = 0,
+    Censored = 0,
+    N = N,
+    Exit_prior = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    CIR = 0
+  )
+
+  bind_rows(baseline, weighted) %>%
+    arrange(dayofobs)
+}
+
+
+# Bootstrap resampling within each analysis group
+bootstrap_weighted_cir <- function(dat, B = 200) {
+  patient_ids <- unique(dat$patientid)
+
+  purrr::map_dfr(seq_len(B), function(b) {
+    sampled_ids <- sample(patient_ids, size = length(patient_ids), replace = TRUE)
+
+    boot_dat <- purrr::map_dfr(sampled_ids, function(id) {
+      dat %>% filter(patientid == id)
+    })
+
+    calc_weighted_cir(boot_dat) %>%
+      mutate(bootstrap = b)
+  })
+}
+
+
+# Run the bootstrap separately within each study-specific analysis group
+set.seed(123)
+tic()
+weighted_bootstrap_curves_TTE <- OPRA_IE_sitePAFs_KM_analysis_pooled_TTE %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(~ bootstrap_weighted_cir(.x, B = 200))
+toc() # 3.6mins
+
+
+# Create a common set of time points from the original weighted curve
+weighted_time_grid_TTE <- OPRA_IE_sitePAFs_KM_weighted_TTE %>%
+  distinct(analysis_group, dayofobs) %>%
+  group_by(analysis_group) %>%
+  summarise(time_points = list(sort(unique(dayofobs))), .groups = "drop")
+
+
+# Fill each bootstrap replicate onto the common time grid
+weighted_bootstrap_curves_filled_TTE <- weighted_bootstrap_curves_TTE %>%
+  left_join(weighted_time_grid_TTE, by = "analysis_group") %>%
+  group_by(analysis_group, bootstrap) %>%
+  tidyr::complete(dayofobs = unlist(time_points)) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  tidyr::fill(CIR, .direction = "down") %>%
+  ungroup()
+
+
+# Summarise bootstrap curves into pointwise 95% CIs
+weighted_bootstrap_ci_TTE <- weighted_bootstrap_curves_filled_TTE %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    lower_CIR = quantile(CIR, 0.025, na.rm = TRUE),
+    upper_CIR = quantile(CIR, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Build the final weighted CIR dataset (risk of Pv treatment failure)
+#   - keep the main curve as the one computed using the original data
+#   - use the bootstrap 2.5th and 97.5th percentiles to construct the 95%CI
+
+```{r}
+
+# Weighted (Pv treatment failure) - point estimates from original dataset
+km_weighted_pooled_cir_TTE <- OPRA_IE_sitePAFs_KM_weighted_TTE %>%
+  mutate(
+    CIR = 1 - Survival
+  ) %>%
+  select(analysis_group, dayofobs, CIR)
+
+
+# Join weighted CIR with bootstrap 95% CI
+km_weighted_pooled_cir_TTE <- km_weighted_pooled_cir_TTE %>%
+  left_join(
+    weighted_bootstrap_ci_TTE,
+    by = c("analysis_group", "dayofobs")
+  )
+
+
+# Check weighted CIR dataset
+glimpse(km_weighted_pooled_cir_TTE)
+
+
+# Check for missing confidence limits
+km_weighted_pooled_cir_TTE %>%
+  summarise(
+    n_missing_lower = sum(is.na(lower_CIR)),
+    n_missing_upper = sum(is.na(upper_CIR))
+  ) # none missing
+
+
+# Build CIR plot data for the weighted analysis
+km_weighted_cir_plot_TTE <- km_weighted_pooled_cir_TTE %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Extract the CIR of treatment failure at 360 days for each analysis group
+
+```{r}
+
+### CIR at 360 days
+
+# Helper function to extract closest time point to 360 days
+get_cir_360 <- function(df) {
+  df %>%
+    group_by(analysis_group) %>%
+    slice_min(abs(dayofobs - 360), n = 1) %>%
+    ungroup()
+}
+
+# Extract values
+wt_360_TTE  <- get_cir_360(km_weighted_pooled_cir_TTE)
+
+# Function to format percentage
+fmt <- function(x) sprintf("%.1f", 100 * x)
+
+# Print statements
+cat(sprintf(
+  "TTE-only, TTE for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in OPRA.\n",
+  fmt(wt_360_TTE$CIR[wt_360_TTE$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_TTE$lower_CIR[wt_360_TTE$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_TTE$upper_CIR[wt_360_TTE$analysis_group == "OPRA - No primaquine"])
+))
+
+cat(sprintf(
+  "TTE-only, TTE for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with low-dose PQ in OPRA.\n",
+  fmt(wt_360_TTE$CIR[wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_TTE$lower_CIR[wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_TTE$upper_CIR[wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"])
+))
+
+cat(sprintf(
+  "TTE-only, TTE for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in IE.\n",
+  fmt(wt_360_TTE$CIR[wt_360_TTE$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_TTE$lower_CIR[wt_360_TTE$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_TTE$upper_CIR[wt_360_TTE$analysis_group == "IE - No primaquine"])
+))
+
+cat(sprintf(
+  "TTE-only, TTE for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with high-dose PQ in IE.\n",
+  fmt(wt_360_TTE$CIR[wt_360_TTE$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_TTE$lower_CIR[wt_360_TTE$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_TTE$upper_CIR[wt_360_TTE$analysis_group == "IE - High-dose primaquine"])
+))
+
+```
+
+### Start making a df to store these results, and keep adding to it
+
+```{r}
+
+# Create dataframe containing TTE-only CIR and 95% CI estimates at 360 days
+CIR_360_sens_analyses <- tibble(
+  Method = "TTE_only",
+  
+  OPRA_NoPQ_CIR =
+    wt_360_TTE$CIR[
+      wt_360_TTE$analysis_group == "OPRA - No primaquine"
+    ],
+  OPRA_NoPQ_lowerCI =
+    wt_360_TTE$lower_CIR[
+      wt_360_TTE$analysis_group == "OPRA - No primaquine"
+    ],
+  OPRA_NoPQ_upperCI =
+    wt_360_TTE$upper_CIR[
+      wt_360_TTE$analysis_group == "OPRA - No primaquine"
+    ],
+  
+  OPRA_LowPQ_CIR =
+    wt_360_TTE$CIR[
+      wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"
+    ],
+  OPRA_LowPQ_lowerCI =
+    wt_360_TTE$lower_CIR[
+      wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"
+    ],
+  OPRA_LowPQ_upperCI =
+    wt_360_TTE$upper_CIR[
+      wt_360_TTE$analysis_group == "OPRA - Low-dose primaquine"
+    ],
+  
+  IE_NoPQ_CIR =
+    wt_360_TTE$CIR[
+      wt_360_TTE$analysis_group == "IE - No primaquine"
+    ],
+  IE_NoPQ_lowerCI =
+    wt_360_TTE$lower_CIR[
+      wt_360_TTE$analysis_group == "IE - No primaquine"
+    ],
+  IE_NoPQ_upperCI =
+    wt_360_TTE$upper_CIR[
+      wt_360_TTE$analysis_group == "IE - No primaquine"
+    ],
+  
+  IE_HighPQ_CIR =
+    wt_360_TTE$CIR[
+      wt_360_TTE$analysis_group == "IE - High-dose primaquine"
+    ],
+  IE_HighPQ_lowerCI =
+    wt_360_TTE$lower_CIR[
+      wt_360_TTE$analysis_group == "IE - High-dose primaquine"
+    ],
+  IE_HighPQ_upperCI =
+    wt_360_TTE$upper_CIR[
+      wt_360_TTE$analysis_group == "IE - High-dose primaquine"
+    ]
+)
+
+CIR_360_sens_analyses
+
+```
+
+###
+### Pv3Rs-only analysis where missing genetic output = mean Pv3Rs P(failure) for non-missing first recs in that treatment group
+###
+
+# Work out the mean P(failure) among first recs with a non-missing Pv3Rs output in each treatment group using:
+#   - TTE-Pv3Rs P(failure)
+#   - Pv3Rs-only P(failure)
+
+```{r}
+
+# Write statements summarising the TTE-Pv3Rs and Pv3Rs-only P(failure)s for non-Pv3Rs-missing first recs by treatment group
+OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    TTE_Pv3Rs_prob = case_when(
+      study == "OPRA" ~ Pv3Rs_ttoe_prob_L,
+      study == "IE"   ~ Pv3Rs_ttoe_prob_L_sitePAFs
+    ),
+    Pv3Rs_only_prob = case_when(
+      study == "OPRA" ~ Pv3Rs_only_prob_L,
+      study == "IE"   ~ Pv3Rs_only_prob_L_sitePAFs
+    )
+  ) %>%
+  group_by(analysis_group) %>%
+  summarise(
+    N_total = sum(event == 1, na.rm = TRUE),
+    N_nonmissing = sum(event == 1 & !is.na(TTE_Pv3Rs_prob)),
+    mean_TTE_Pv3Rs = mean(
+      TTE_Pv3Rs_prob[event == 1],
+      na.rm = TRUE
+    ),
+    mean_Pv3Rs_only = mean(
+      Pv3Rs_only_prob[event == 1 & !is.na(TTE_Pv3Rs_prob)],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  purrr::pwalk(
+    function(analysis_group, N_total, N_nonmissing,
+             mean_TTE_Pv3Rs, mean_Pv3Rs_only) {
+
+      writeLines(
+        paste0(
+          "Of ", N_total, " first recurrences in ",
+          analysis_group, ", ", N_nonmissing,
+          " had a non-missing TTE-Pv3Rs output and had a mean ",
+          "TTE-Pv3Rs P(failure) of ",
+          sprintf("%.3f", mean_TTE_Pv3Rs), "."
+        )
+      )
+
+      writeLines(
+        paste0(
+          "Of ", N_total, " first recurrences in ",
+          analysis_group, ", ", N_nonmissing,
+          " had a non-missing TTE-Pv3Rs output and had a mean ",
+          "Pv3Rs-only P(failure) of ",
+          sprintf("%.3f", mean_Pv3Rs_only), "."
+        )
+      )
+    }
+  )
+
+```
+
+# Save the mean Pv3Rs-only P(failure) for non-Pv3Rs-missing first recs by treatment group
+
+```{r}
+
+# Create a summary table of mean Pv3Rs-only probabilities of failure by treatment group
+Pv3Rs_mean_Pfailure_by_group <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    Pv3Rs_only_prob = case_when(
+      study == "OPRA" ~ Pv3Rs_only_prob_L,
+      study == "IE"   ~ Pv3Rs_only_prob_L_sitePAFs
+    )
+  ) %>%
+  group_by(analysis_group) %>%
+  summarise(
+    N_total = sum(event == 1, na.rm = TRUE),
+    N_nonmissing = sum(event == 1 & !is.na(Pv3Rs_only_prob)),
+    mean_Pv3Rs_only = mean(
+      Pv3Rs_only_prob[event == 1],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+
+# Extract these mean probabilities for each treatment group
+OPRA_NoPQ_Pv3Rs_mean_Pfailure <- Pv3Rs_mean_Pfailure_by_group %>%
+  filter(analysis_group == "OPRA - No primaquine") %>%
+  pull(mean_Pv3Rs_only)
+
+OPRA_LowPQ_Pv3Rs_mean_Pfailure <- Pv3Rs_mean_Pfailure_by_group %>%
+  filter(analysis_group == "OPRA - Low-dose primaquine") %>%
+  pull(mean_Pv3Rs_only)
+
+IE_NoPQ_Pv3Rs_mean_Pfailure <- Pv3Rs_mean_Pfailure_by_group %>%
+  filter(analysis_group == "IE - No primaquine") %>%
+  pull(mean_Pv3Rs_only)
+
+IE_HighPQ_Pv3Rs_mean_Pfailure <- Pv3Rs_mean_Pfailure_by_group %>%
+  filter(analysis_group == "IE - High-dose primaquine") %>%
+  pull(mean_Pv3Rs_only)
+
+```
+
+# - make a weighted KM dataset where the Pv3Rs P(failure) is the final_prob_failure for all first recs that have an output, otherwise take the mean Pv3Rs P(failure) for non-missing first recs for that treatment group
+
+```{r}
+
+# Create new KM dataset object and create the final failure probability
+#   - Pv3Rs_only_prob_L if study is "OPRA" and Pv3Rs_only_prob_L is non-missing
+#   - OPRA_NoPQ_Pv3Rs_mean_Pfailure if study is "OPRA" and Pv3Rs_only_prob_L is missing and treatment group=No PQ
+#   - OPRA_LowPQ_Pv3Rs_mean_Pfailure if study is "OPRA" and Pv3Rs_only_prob_L is missing and treatment group=Low PQ
+#   - Pv3Rs_only_prob_L_sitePAFs if study is "IE" and Pv3Rs_only_prob_L_sitePAFs is non-missing
+#   - IE_NoPQ_Pv3Rs_mean_Pfailure if study is "IE" and Pv3Rs_only_prob_L_sitePAFs is missing and treatment group=No PQ
+#   - IE_HighPQ_Pv3Rs_mean_Pfailure if study is "IE" and Pv3Rs_only_prob_L_sitePAFs is missing and treatment group=High PQ
+OPRA_IE_sitePAFs_KM_analysis_pooled_Pv3Rs <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    final_prob_failure = case_when(
+      event == 1 & study == "OPRA" & !is.na(Pv3Rs_only_prob_L) ~ Pv3Rs_only_prob_L,
+      event == 1 & study == "OPRA" &  is.na(Pv3Rs_only_prob_L) &
+        analysis_group == "OPRA - No primaquine" ~ OPRA_NoPQ_Pv3Rs_mean_Pfailure,
+      event == 1 & study == "OPRA" &  is.na(Pv3Rs_only_prob_L) &
+        analysis_group == "OPRA - Low-dose primaquine" ~ OPRA_LowPQ_Pv3Rs_mean_Pfailure,
+      event == 1 & study == "IE" & !is.na(Pv3Rs_only_prob_L_sitePAFs) ~ Pv3Rs_only_prob_L_sitePAFs,
+      event == 1 & study == "IE" &  is.na(Pv3Rs_only_prob_L_sitePAFs) &
+        analysis_group == "IE - No primaquine" ~ IE_NoPQ_Pv3Rs_mean_Pfailure,
+      event == 1 & study == "IE" &  is.na(Pv3Rs_only_prob_L_sitePAFs) &
+        analysis_group == "IE - High-dose primaquine" ~ IE_HighPQ_Pv3Rs_mean_Pfailure,
+      TRUE ~ 0
+    )
+  )
+
+
+# Weighted K-M analysis - weight each first Pv recurrence by its P(failure)
+#   - patients remain as whole integer counts
+#   - we censor at the time of loss to follow-up or at a Pf recurrence if this is the first event
+OPRA_IE_sitePAFs_KM_weighted_Pv3Rs <- OPRA_IE_sitePAFs_KM_analysis_pooled_Pv3Rs %>%
+  mutate(
+    event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+  ) %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    Pv_failure   = sum(event_wt, na.rm = TRUE),
+    Events_count = sum(Censored == 0, na.rm = TRUE),
+    Censored     = sum(Censored == 1, na.rm = TRUE),
+    .groups      = "drop"
+  ) %>%
+  left_join(N_by_group, by = "analysis_group") %>%
+  group_by(analysis_group) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+    Begin_Total = N - Exit_prior,
+    Pr_Pv_failure = Pv_failure / Begin_Total,
+    Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+    Survival = cumprod(replace_na(Pr_no_Pv_failure, 1))
+  ) %>%
+  ungroup()
+
+
+# Add baseline rows (for day 0 per treatment/analysis group)
+baseline_rows <- N_by_group %>%
+  mutate(
+    dayofobs = 0,
+    Pv_failure = 0,
+    Censored = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    Exit_prior = 0
+  )
+
+OPRA_IE_sitePAFs_KM_weighted_Pv3Rs <- bind_rows(baseline_rows, OPRA_IE_sitePAFs_KM_weighted_Pv3Rs) %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Generate boostrap 95%CI for the weighted curves
+#   - N.B. currently I do bootstrap resampling of patients with replacement within each study-specific treatment group such that the no. of patients in each study-specific treatment group remains the same
+
+```{r}
+
+# Create 200 bootstrap weighted CIR curves, resampling patients within each study-treatment group and recalculating the weighted curve each time
+
+
+# Run the bootstrap separately within each study-specific analysis group
+set.seed(123)
+tic()
+weighted_bootstrap_curves_Pv3Rs <- OPRA_IE_sitePAFs_KM_analysis_pooled_Pv3Rs %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(~ bootstrap_weighted_cir(.x, B = 200))
+toc() # 5mins
+
+
+# Create a common set of time points from the original weighted curve
+weighted_time_grid_Pv3Rs <- OPRA_IE_sitePAFs_KM_weighted_Pv3Rs %>%
+  distinct(analysis_group, dayofobs) %>%
+  group_by(analysis_group) %>%
+  summarise(time_points = list(sort(unique(dayofobs))), .groups = "drop")
+
+
+# Fill each bootstrap replicate onto the common time grid
+weighted_bootstrap_curves_filled_Pv3Rs <- weighted_bootstrap_curves_Pv3Rs %>%
+  left_join(weighted_time_grid_Pv3Rs, by = "analysis_group") %>%
+  group_by(analysis_group, bootstrap) %>%
+  tidyr::complete(dayofobs = unlist(time_points)) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  tidyr::fill(CIR, .direction = "down") %>%
+  ungroup()
+
+
+# Summarise bootstrap curves into pointwise 95% CIs
+weighted_bootstrap_ci_Pv3Rs <- weighted_bootstrap_curves_filled_Pv3Rs %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    lower_CIR = quantile(CIR, 0.025, na.rm = TRUE),
+    upper_CIR = quantile(CIR, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Build the final weighted CIR dataset (risk of Pv treatment failure)
+#   - keep the main curve as the one computed using the original data
+#   - use the bootstrap 2.5th and 97.5th percentiles to construct the 95%CI
+
+```{r}
+
+# Weighted (Pv treatment failure) - point estimates from original dataset
+km_weighted_pooled_cir_Pv3Rs <- OPRA_IE_sitePAFs_KM_weighted_Pv3Rs %>%
+  mutate(
+    CIR = 1 - Survival
+  ) %>%
+  select(analysis_group, dayofobs, CIR)
+
+
+# Join weighted CIR with bootstrap 95% CI
+km_weighted_pooled_cir_Pv3Rs <- km_weighted_pooled_cir_Pv3Rs %>%
+  left_join(
+    weighted_bootstrap_ci_Pv3Rs,
+    by = c("analysis_group", "dayofobs")
+  )
+
+
+# Check weighted CIR dataset
+glimpse(km_weighted_pooled_cir_Pv3Rs)
+
+
+# Check for missing confidence limits
+km_weighted_pooled_cir_Pv3Rs %>%
+  summarise(
+    n_missing_lower = sum(is.na(lower_CIR)),
+    n_missing_upper = sum(is.na(upper_CIR))
+  ) # none missing
+
+
+# Build CIR plot data for the weighted analysis
+km_weighted_cir_plot_Pv3Rs <- km_weighted_pooled_cir_Pv3Rs %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Extract the CIR of treatment failure at 360 days for each analysis group
+
+```{r}
+
+### CIR at 360 days
+
+# Extract values
+wt_360_Pv3Rs  <- get_cir_360(km_weighted_pooled_cir_Pv3Rs)
+
+# Print statements
+cat(sprintf(
+  "Pv3Rs-only, mean Pv3Rs P(failure) for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in OPRA.\n",
+  fmt(wt_360_Pv3Rs$CIR[wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_Pv3Rs$lower_CIR[wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_Pv3Rs$upper_CIR[wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"])
+))
+
+cat(sprintf(
+  "Pv3Rs-only, mean Pv3Rs P(failure) for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with low-dose PQ in OPRA.\n",
+  fmt(wt_360_Pv3Rs$CIR[wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_Pv3Rs$lower_CIR[wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_Pv3Rs$upper_CIR[wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"])
+))
+
+cat(sprintf(
+  "Pv3Rs-only, mean Pv3Rs P(failure) for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in IE.\n",
+  fmt(wt_360_Pv3Rs$CIR[wt_360_Pv3Rs$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_Pv3Rs$lower_CIR[wt_360_Pv3Rs$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_Pv3Rs$upper_CIR[wt_360_Pv3Rs$analysis_group == "IE - No primaquine"])
+))
+
+cat(sprintf(
+  "Pv3Rs-only, mean Pv3Rs P(failure) for missing genetic output: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with high-dose PQ in IE.\n",
+  fmt(wt_360_Pv3Rs$CIR[wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_Pv3Rs$lower_CIR[wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_Pv3Rs$upper_CIR[wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"])
+))
+
+```
+
+### Add these results to the summary df
+
+```{r}
+
+# Add Pv3Rs-only sensitivity analysis results to summary dataframe
+CIR_360_sens_analyses <- CIR_360_sens_analyses %>%
+  bind_rows(
+    tibble(
+      Method = "Pv3Rs_missing_meanPv3Rs",
+      
+      OPRA_NoPQ_CIR =
+        wt_360_Pv3Rs$CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"
+        ],
+      OPRA_NoPQ_lowerCI =
+        wt_360_Pv3Rs$lower_CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"
+        ],
+      OPRA_NoPQ_upperCI =
+        wt_360_Pv3Rs$upper_CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - No primaquine"
+        ],
+      
+      OPRA_LowPQ_CIR =
+        wt_360_Pv3Rs$CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+      OPRA_LowPQ_lowerCI =
+        wt_360_Pv3Rs$lower_CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+      OPRA_LowPQ_upperCI =
+        wt_360_Pv3Rs$upper_CIR[
+          wt_360_Pv3Rs$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+      
+      IE_NoPQ_CIR =
+        wt_360_Pv3Rs$CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - No primaquine"
+        ],
+      IE_NoPQ_lowerCI =
+        wt_360_Pv3Rs$lower_CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - No primaquine"
+        ],
+      IE_NoPQ_upperCI =
+        wt_360_Pv3Rs$upper_CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - No primaquine"
+        ],
+      
+      IE_HighPQ_CIR =
+        wt_360_Pv3Rs$CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"
+        ],
+      IE_HighPQ_lowerCI =
+        wt_360_Pv3Rs$lower_CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"
+        ],
+      IE_HighPQ_upperCI =
+        wt_360_Pv3Rs$upper_CIR[
+          wt_360_Pv3Rs$analysis_group == "IE - High-dose primaquine"
+        ]
+    )
+  )
+
+CIR_360_sens_analyses
+
+```
+
+###
+### TTE-PV3Rs analysis where:
+###       - in cases of missing output, we take the TTE prior
+###       - we have correlated TTE-Pv3Rs P(failure) with %IBD estimates
+###       - for instances of possible PV3Rs half-sibling misspecification, where TTE-Pv3Rs P(failure)<0.5 but IBD_estimate>=q95 of the IBD day0-day0 distribution, we also take the TTE prior
+###
+
+# Explore instances of possible PV3Rs half-sibling misspecification by trial and treatment group
+#   - where Pv3Rs P(failure)<0.5 but IBD_estimate>=q95 of the IBD day0-day0 distribution
+#   - where TTE-Pv3Rs P(failure)<0.5 but IBD_estimate>=q95 of the IBD day0-day0 distribution
+
+```{r}
+
+# Load the q95 of the IBD day0-day0 distribution for OPRA and for IE Arba Minch (we ignore the one for IE Metahara as only 2 first recs came from Metahara with genetic outputs available, both with Pv3Rs estimated P(failure)~1 and %IBD~100%)
+load("../RData/Genetic_data/OPRA_day0_IBD.RData")
+load("../RData/Genetic_data/IE_AM_day0_IBD.RData")
+
+OPRA_q95 <- quantile(OPRA_day0_IBD$estimate, probs = 0.95, na.rm = TRUE)
+IE_AM_q95 <- quantile(IE_AM_day0_IBD$estimate, probs = 0.95, na.rm = TRUE)
+
+
+# How many instances of possible Pv3Rs half-sibling misspecification when we use Pv3Rs-only estimates (as per our definition in the title of this section above), by trial and treatment group?
+# - Note: The denominators include only first recurrences with non-missing Pv3Rs P(failure) and IBD point estimates. The percentages therefore represent the proportion of evaluable first recurrences meeting both criteria within each trial and treatment group.
+
+
+# OPRA - No PQ
+n_OPRA_noPQ_Pv3Rs_only <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 0,
+         !is.na(Pv3Rs_only_prob_L),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_OPRA_noPQ_misspec_Pv3Rs_only <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 0,
+         Pv3Rs_only_prob_L < 0.5,
+         IBD_estimate >= OPRA_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in OPRA after No PQ - %d (%.1f%%) have Pv3Rs-only P(failure)<0.5 and IBD>=q95",
+  n_OPRA_noPQ_Pv3Rs_only, n_OPRA_noPQ_misspec_Pv3Rs_only,
+  100 * n_OPRA_noPQ_misspec_Pv3Rs_only / n_OPRA_noPQ_Pv3Rs_only
+))
+
+
+# OPRA - Low-dose PQ
+n_OPRA_PQ_Pv3Rs_only <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 1,
+         !is.na(Pv3Rs_only_prob_L),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_OPRA_PQ_misspec_Pv3Rs_only <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 1,
+         Pv3Rs_only_prob_L < 0.5,
+         IBD_estimate >= OPRA_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in OPRA after Low-dose PQ - %d (%.1f%%) have Pv3Rs-only P(failure)<0.5 and IBD>=q95",
+  n_OPRA_PQ_Pv3Rs_only, n_OPRA_PQ_misspec_Pv3Rs_only,
+  100 * n_OPRA_PQ_misspec_Pv3Rs_only / n_OPRA_PQ_Pv3Rs_only
+))
+
+
+# IE - No PQ
+n_IE_noPQ_Pv3Rs_only <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 0,
+         !is.na(Pv3Rs_only_prob_L_sitePAFs),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_IE_noPQ_misspec_Pv3Rs_only <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 0,
+         Pv3Rs_only_prob_L_sitePAFs < 0.5,
+         IBD_estimate >= IE_AM_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in IE after No PQ - %d (%.1f%%) have Pv3Rs-only P(failure)<0.5 and IBD>=q95",
+  n_IE_noPQ_Pv3Rs_only, n_IE_noPQ_misspec_Pv3Rs_only,
+  100 * n_IE_noPQ_misspec_Pv3Rs_only / n_IE_noPQ_Pv3Rs_only
+))
+
+
+# IE - High-dose PQ
+n_IE_PQ_Pv3Rs_only <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 1,
+         !is.na(Pv3Rs_only_prob_L_sitePAFs),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_IE_PQ_misspec_Pv3Rs_only <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 1,
+         Pv3Rs_only_prob_L_sitePAFs < 0.5,
+         IBD_estimate >= IE_AM_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in IE after High-dose PQ - %d (%.1f%%) have Pv3Rs-only P(failure)<0.5 and IBD>=q95",
+  n_IE_PQ_Pv3Rs_only, n_IE_PQ_misspec_Pv3Rs_only,
+  100 * n_IE_PQ_misspec_Pv3Rs_only / n_IE_PQ_Pv3Rs_only
+))
+
+
+# How many instances of possible TTE-Pv3Rs half-sibling misspecification (as per our definition in the title of this section above), by trial and treatment group?
+# - Note: The denominators include only first recurrences with non-missing TTE-Pv3Rs P(failure) and IBD point estimates. The percentages therefore represent the proportion of evaluable first recurrences meeting both criteria within each trial and treatment group.
+
+
+# OPRA - No PQ
+n_OPRA_noPQ <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 0,
+         !is.na(Pv3Rs_ttoe_prob_L),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_OPRA_noPQ_misspec <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 0,
+         Pv3Rs_ttoe_prob_L < 0.5,
+         IBD_estimate >= OPRA_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in OPRA after No PQ - %d (%.1f%%) have TTE-Pv3Rs P(failure)<0.5 and IBD>=q95",
+  n_OPRA_noPQ, n_OPRA_noPQ_misspec,
+  100 * n_OPRA_noPQ_misspec / n_OPRA_noPQ
+))
+
+
+# OPRA - Low-dose PQ
+n_OPRA_PQ <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 1,
+         !is.na(Pv3Rs_ttoe_prob_L),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_OPRA_PQ_misspec <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(PQ == 1,
+         Pv3Rs_ttoe_prob_L < 0.5,
+         IBD_estimate >= OPRA_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in OPRA after Low-dose PQ - %d (%.1f%%) have TTE-Pv3Rs P(failure)<0.5 and IBD>=q95",
+  n_OPRA_PQ, n_OPRA_PQ_misspec,
+  100 * n_OPRA_PQ_misspec / n_OPRA_PQ
+))
+
+
+# IE - No PQ
+n_IE_noPQ <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 0,
+         !is.na(Pv3Rs_ttoe_prob_L_sitePAFs),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_IE_noPQ_misspec <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 0,
+         Pv3Rs_ttoe_prob_L_sitePAFs < 0.5,
+         IBD_estimate >= IE_AM_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in IE after No PQ - %d (%.1f%%) have TTE-Pv3Rs P(failure)<0.5 and IBD>=q95",
+  n_IE_noPQ, n_IE_noPQ_misspec,
+  100 * n_IE_noPQ_misspec / n_IE_noPQ
+))
+
+
+# IE - High-dose PQ
+n_IE_PQ <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 1,
+         !is.na(Pv3Rs_ttoe_prob_L_sitePAFs),
+         !is.na(IBD_estimate)) %>%
+  nrow()
+
+n_IE_PQ_misspec <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(PQ == 1,
+         Pv3Rs_ttoe_prob_L_sitePAFs < 0.5,
+         IBD_estimate >= IE_AM_q95) %>%
+  nrow()
+
+writeLines(sprintf(
+  "%d first recs in IE after High-dose PQ - %d (%.1f%%) have TTE-Pv3Rs P(failure)<0.5 and IBD>=q95",
+  n_IE_PQ, n_IE_PQ_misspec,
+  100 * n_IE_PQ_misspec / n_IE_PQ
+))
+
+```
+
+# Create a df with all the available metrics for first recurrences where we have possible Pv3Rs half-sibling misspecification
+
+```{r}
+
+# Create a combined dataframe of possible Pv3Rs half-sibling misspecification cases
+
+Pv3Rs_IBD_poss_misspec <- bind_rows(
+
+  # OPRA
+  OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+    mutate(
+      trial = "OPRA",
+      treatment_group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+    ) %>%
+    filter(
+      Pv3Rs_only_prob_L < 0.5,
+      IBD_estimate >= OPRA_q95
+    ),
+
+  # IE
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+    rename(
+      Pv3Rs_only_prob_L = Pv3Rs_only_prob_L_sitePAFs,
+      Pv3Rs_only_prob_I = Pv3Rs_only_prob_I_sitePAFs,
+      Pv3Rs_ttoe_prob_L = Pv3Rs_ttoe_prob_L_sitePAFs,
+      Pv3Rs_ttoe_prob_I = Pv3Rs_ttoe_prob_I_sitePAFs
+    ) %>%
+    mutate(
+      trial = "IE",
+      treatment_group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+    ) %>%
+    filter(
+      Pv3Rs_only_prob_L < 0.5,
+      IBD_estimate >= IE_AM_q95
+    )
+
+) %>%
+  relocate(trial, treatment_group, patientid, Episode_Identifier)
+
+
+# Check number of cases by trial and treatment group
+Pv3Rs_IBD_poss_misspec %>%
+  count(trial, treatment_group)
+
+
+# Save df
+save(Pv3Rs_IBD_poss_misspec,
+       file = "../RData/Genetic_data/Pv3Rs_IBD_poss_misspec.RData")
+
+
+```
+
+# Create a df with all the available metrics for first recurrences where we have possible TTE-Pv3Rs half-sibling misspecification
+
+```{r}
+
+# Create a combined dataframe of possible TTE-Pv3Rs half-sibling misspecification cases
+
+TTEPv3Rs_IBD_poss_misspec <- bind_rows(
+
+  # OPRA
+  OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+    mutate(
+      trial = "OPRA",
+      treatment_group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+    ) %>%
+    filter(
+      Pv3Rs_ttoe_prob_L < 0.5,
+      IBD_estimate >= OPRA_q95
+    ),
+
+  # IE
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+    rename(
+      Pv3Rs_only_prob_L = Pv3Rs_only_prob_L_sitePAFs,
+      Pv3Rs_only_prob_I = Pv3Rs_only_prob_I_sitePAFs,
+      Pv3Rs_ttoe_prob_L = Pv3Rs_ttoe_prob_L_sitePAFs,
+      Pv3Rs_ttoe_prob_I = Pv3Rs_ttoe_prob_I_sitePAFs
+    ) %>%
+    mutate(
+      trial = "IE",
+      treatment_group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+    ) %>%
+    filter(
+      Pv3Rs_ttoe_prob_L < 0.5,
+      IBD_estimate >= IE_AM_q95
+    )
+
+) %>%
+  relocate(trial, treatment_group, patientid, Episode_Identifier)
+
+
+# Check number of cases by trial and treatment group
+TTEPv3Rs_IBD_poss_misspec %>%
+  count(trial, treatment_group)
+
+
+# Save df
+save(TTEPv3Rs_IBD_poss_misspec,
+       file = "../RData/Genetic_data/TTEPv3Rs_IBD_poss_misspec.RData")
+
+
+```
+
+# Now move on to the CIR analysis
+
+```{r}
+
+# Create new KM dataset object and create the final failure probability
+#   - Pv3Rs_ttoe_prob_L if study is "OPRA" and Pv3Rs_ttoe_prob_L is non-missing and it's not a possible half-sib misspec
+#   - Relapse_mean_theta if study is "OPRA" and Pv3Rs_ttoe_prob_L is missing or a possible half-sib misspec
+#   - Pv3Rs_ttoe_prob_L_sitePAFs if study is "IE" and Pv3Rs_ttoe_prob_L_sitePAFs is non-missing and it's not a possible half-sib misspec
+#   - Relapse_mean_theta if study is "IE" and Pv3Rs_ttoe_prob_L_sitePAFs is missing or a possible half-sib misspec
+OPRA_IE_sitePAFs_KM_analysis_pooled_TTEPv3Rs_misspec <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    possible_half_sib_misspec = paste(study, patientid) %in%
+    paste(TTEPv3Rs_IBD_poss_misspec$trial,
+    TTEPv3Rs_IBD_poss_misspec$patientid),
+    
+    final_prob_failure = case_when(
+      event == 1 & study == "OPRA" & !is.na(Pv3Rs_ttoe_prob_L) & !possible_half_sib_misspec ~ Pv3Rs_ttoe_prob_L,
+      event == 1 & study == "OPRA" & (is.na(Pv3Rs_ttoe_prob_L) | possible_half_sib_misspec) ~ Relapse_mean_theta,
+      event == 1 & study == "IE" & !is.na(Pv3Rs_ttoe_prob_L_sitePAFs) & !possible_half_sib_misspec ~ Pv3Rs_ttoe_prob_L_sitePAFs,
+      event == 1 & study == "IE" & (is.na(Pv3Rs_ttoe_prob_L_sitePAFs) | possible_half_sib_misspec) ~ Relapse_mean_theta,
+      TRUE ~ 0
+    )
+  )
+
+
+# Weighted K-M analysis - weight each first Pv recurrence by its final P(failure)
+#   - patients remain as whole integer counts
+#   - we censor at the time of loss to follow-up or at a Pf recurrence if this is the first event
+OPRA_IE_sitePAFs_KM_weighted_TTEPv3Rs_misspec <- OPRA_IE_sitePAFs_KM_analysis_pooled_TTEPv3Rs_misspec %>%
+  mutate(
+    event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+  ) %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    Pv_failure   = sum(event_wt, na.rm = TRUE),
+    Events_count = sum(Censored == 0, na.rm = TRUE),
+    Censored     = sum(Censored == 1, na.rm = TRUE),
+    .groups      = "drop"
+  ) %>%
+  left_join(N_by_group, by = "analysis_group") %>%
+  group_by(analysis_group) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+    Begin_Total = N - Exit_prior,
+    Pr_Pv_failure = Pv_failure / Begin_Total,
+    Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+    Survival = cumprod(replace_na(Pr_no_Pv_failure, 1))
+  ) %>%
+  ungroup()
+
+
+# Add baseline rows (for day 0 per treatment/analysis group)
+baseline_rows <- N_by_group %>%
+  mutate(
+    dayofobs = 0,
+    Pv_failure = 0,
+    Censored = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    Exit_prior = 0
+  )
+
+OPRA_IE_sitePAFs_KM_weighted_TTEPv3Rs_misspec <- bind_rows(baseline_rows, OPRA_IE_sitePAFs_KM_weighted_TTEPv3Rs_misspec) %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Generate boostrap 95%CI for the weighted curves
+#   - N.B. currently I do bootstrap resampling of patients with replacement within each study-specific treatment group such that the no. of patients in each study-specific treatment group remains the same
+
+```{r}
+
+# Create 200 bootstrap weighted CIR curves, resampling patients within each study-treatment group and recalculating the weighted curve each time
+
+# Run the bootstrap separately within each study-specific analysis group
+set.seed(123)
+tic()
+weighted_bootstrap_curves_TTEPv3Rs_misspec <- OPRA_IE_sitePAFs_KM_analysis_pooled_TTEPv3Rs_misspec %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(~ bootstrap_weighted_cir(.x, B = 200))
+toc() # ~2mins
+
+
+# Create a common set of time points from the original weighted curve
+weighted_time_grid_TTEPv3Rs_misspec <- OPRA_IE_sitePAFs_KM_weighted_TTEPv3Rs_misspec %>%
+  distinct(analysis_group, dayofobs) %>%
+  group_by(analysis_group) %>%
+  summarise(time_points = list(sort(unique(dayofobs))), .groups = "drop")
+
+
+# Fill each bootstrap replicate onto the common time grid
+weighted_bootstrap_curves_filled_TTEPv3Rs_misspec <- weighted_bootstrap_curves_TTEPv3Rs_misspec %>%
+  left_join(weighted_time_grid_TTEPv3Rs_misspec, by = "analysis_group") %>%
+  group_by(analysis_group, bootstrap) %>%
+  tidyr::complete(dayofobs = unlist(time_points)) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  tidyr::fill(CIR, .direction = "down") %>%
+  ungroup()
+
+
+# Summarise bootstrap curves into pointwise 95% CIs
+weighted_bootstrap_ci_TTEPv3Rs_misspec <- weighted_bootstrap_curves_filled_TTEPv3Rs_misspec %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    lower_CIR = quantile(CIR, 0.025, na.rm = TRUE),
+    upper_CIR = quantile(CIR, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Build the final weighted CIR dataset (risk of Pv treatment failure)
+#   - keep the main curve as the one computed using the original data
+#   - use the bootstrap 2.5th and 97.5th percentiles to construct the 95%CI
+
+```{r}
+
+# Weighted (Pv treatment failure) - point estimates from original dataset
+km_weighted_pooled_cir_TTEPv3Rs_misspec <- OPRA_IE_sitePAFs_KM_weighted_TTEPv3Rs_misspec %>%
+  mutate(
+    CIR = 1 - Survival
+  ) %>%
+  select(analysis_group, dayofobs, CIR)
+
+
+# Join weighted CIR with bootstrap 95% CI
+km_weighted_pooled_cir_TTEPv3Rs_misspec <- km_weighted_pooled_cir_TTEPv3Rs_misspec %>%
+  left_join(
+    weighted_bootstrap_ci_TTEPv3Rs_misspec,
+    by = c("analysis_group", "dayofobs")
+  )
+
+
+# Check weighted CIR dataset
+glimpse(km_weighted_pooled_cir_TTEPv3Rs_misspec)
+
+
+# Check for missing confidence limits
+km_weighted_pooled_cir_TTEPv3Rs_misspec %>%
+  summarise(
+    n_missing_lower = sum(is.na(lower_CIR)),
+    n_missing_upper = sum(is.na(upper_CIR))
+  ) # Expect none missing
+
+
+# Build CIR plot data for the weighted analysis
+km_weighted_cir_plot_TTEPv3Rs_misspec <- km_weighted_pooled_cir_TTEPv3Rs_misspec %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Extract the CIR of treatment failure at 360 days for each analysis group
+
+```{r}
+
+### CIR at 360 days
+
+# Extract values
+wt_360_TTEPv3Rs_misspec <- get_cir_360(km_weighted_pooled_cir_TTEPv3Rs_misspec)
+
+# Print statements
+cat(sprintf(
+  "TTE-Pv3Rs, TTE-only for missing outputs or possible half-sib misspecification: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in OPRA.\n",
+  fmt(wt_360_TTEPv3Rs_misspec$CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$lower_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$upper_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"])
+))
+
+cat(sprintf(
+  "TTE-Pv3Rs, TTE-only for missing outputs or possible half-sib misspecification: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with low-dose PQ in OPRA.\n",
+  fmt(wt_360_TTEPv3Rs_misspec$CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$lower_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$upper_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"])
+))
+
+cat(sprintf(
+  "TTE-Pv3Rs, TTE-only for missing outputs or possible half-sib misspecification: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in IE.\n",
+  fmt(wt_360_TTEPv3Rs_misspec$CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$lower_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$upper_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"])
+))
+
+cat(sprintf(
+  "TTE-Pv3Rs, TTE-only for missing outputs or possible half-sib misspecification: The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with high-dose PQ in IE.\n",
+  fmt(wt_360_TTEPv3Rs_misspec$CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$lower_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360_TTEPv3Rs_misspec$upper_CIR[wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"])
+))
+
+```
+
+# Add these results to the summary df
+
+```{r}
+
+# Add TTE-Pv3Rs, TTE-only for missing outputs or possible half-sib misspecification sensitivity analysis to summary dataframe
+CIR_360_sens_analyses <- CIR_360_sens_analyses %>%
+  bind_rows(
+    tibble(
+      Method = "TTEPv3Rs_misspec",
+
+      OPRA_NoPQ_CIR =
+        wt_360_TTEPv3Rs_misspec$CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"
+        ],
+      OPRA_NoPQ_lowerCI =
+        wt_360_TTEPv3Rs_misspec$lower_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"
+        ],
+      OPRA_NoPQ_upperCI =
+        wt_360_TTEPv3Rs_misspec$upper_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - No primaquine"
+        ],
+
+      OPRA_LowPQ_CIR =
+        wt_360_TTEPv3Rs_misspec$CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+      OPRA_LowPQ_lowerCI =
+        wt_360_TTEPv3Rs_misspec$lower_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+      OPRA_LowPQ_upperCI =
+        wt_360_TTEPv3Rs_misspec$upper_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "OPRA - Low-dose primaquine"
+        ],
+
+      IE_NoPQ_CIR =
+        wt_360_TTEPv3Rs_misspec$CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"
+        ],
+      IE_NoPQ_lowerCI =
+        wt_360_TTEPv3Rs_misspec$lower_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"
+        ],
+      IE_NoPQ_upperCI =
+        wt_360_TTEPv3Rs_misspec$upper_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - No primaquine"
+        ],
+
+      IE_HighPQ_CIR =
+        wt_360_TTEPv3Rs_misspec$CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"
+        ],
+      IE_HighPQ_lowerCI =
+        wt_360_TTEPv3Rs_misspec$lower_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"
+        ],
+      IE_HighPQ_upperCI =
+        wt_360_TTEPv3Rs_misspec$upper_CIR[
+          wt_360_TTEPv3Rs_misspec$analysis_group == "IE - High-dose primaquine"
+        ]
+    )
+  )
+
+CIR_360_sens_analyses
+
+# Save this df
+save(CIR_360_sens_analyses,
+       file = "../RData/CIR_analysis/CIR_360_sens_analyses.RData")
+
+```

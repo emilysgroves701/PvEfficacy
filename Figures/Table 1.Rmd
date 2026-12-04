@@ -1,0 +1,645 @@
+---
+title: "Table 1"
+author: "Emily Groves"
+date: "2026-11-02"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+library(flextable)
+library(officer)
+
+```
+
+# Load the relevant data
+
+```{r}
+
+# Baseline clinical data
+dat = haven::read_dta('../Data/Master dataset plus parasite sample IDs - IMPROV and OPRA - first and last days and all recs.dta')
+
+# First event data - results from the time-to-recurrence model
+load("../RData/TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData")
+load("../RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData")
+
+```
+
+# Baseline clinical data - Keep only patients eligible for inclusion in the analysis
+
+```{r}
+
+# Count the no. of patients
+n_distinct(dat$patientid) # 984
+
+
+# Drop G6PDd patients, patients that were excluded from the trial, and pts not followed past day0
+table(dat$rxarm_exp)
+dat <- dat %>%
+  filter(!rxarm_exp %in% c("CQ_PQ6 8W", "Exclude"))
+dat <- dat %>%
+  group_by(patientid) %>%
+  filter(any(dayofobs > 0, na.rm = TRUE)) %>%
+  ungroup()
+
+
+# Count the no. of patients
+n_distinct(dat$patientid) # 972
+
+
+# Rename this clinical_dat
+clinical_dat <- dat
+rm(dat)
+
+```
+
+# Load microhap data
+
+```{r}
+
+dat = haven::read_dta("../Data/Streamlined clinical and filtered microhap allele data - 18-03-26_episodefirstevent.dta")
+
+
+# Left-join pvmicl from these data with clinical_dat - matching on patientid and dayofobs
+clinical_dat <- clinical_dat %>%
+  left_join(
+    dat %>%
+      select(patientid, dayofobs, pvmicl) %>%
+      distinct(),
+    by = c("patientid", "dayofobs")
+  )
+
+```
+
+# Create a df, one row per pt, containing all the data we need for Table 1
+
+```{r}
+
+# Start with clinical_dat
+table1_ptlevel <- clinical_dat %>%
+  filter(dayofobs == 0) %>%
+  select(sid, patientid, ID, age, sex, pvmicl, rxarm_exp) %>%
+  distinct(patientid, .keep_all = TRUE)
+
+
+# Create PQ group variable
+table1_ptlevel <- table1_ptlevel %>%
+  mutate(
+    pq_grp = case_when(
+      rxarm_exp %in% c("AL", "CQ") ~ "No primaquine",
+      sid == "VUSIG" & rxarm_exp %in% c("AL_PQ3.5 14d", "CQ_PQ3.5 14d") ~ "Low-dose primaquine",
+      sid == "EOGVV" & rxarm_exp %in% c("CQ_PQ7 14d", "CQ_PQ7 7d") ~ "High-dose primaquine",
+      TRUE ~ NA_character_
+    )
+  )
+
+
+# Add in Censored and Time_to_event variables from TTE data denoting which pts had a first Pv rec prior to censoring and the day on which the Pv rec or censoring occurred
+table1_ptlevel <- table1_ptlevel %>%
+  left_join(
+    bind_rows(
+      Mod0_ThetaEstimates_OPRA_firstevent %>%
+        select(patientid, Censored, Time_to_event),
+      Mod0_ThetaEstimates_IE_firstevent %>%
+        select(patientid, Censored, Time_to_event)
+    ),
+    by = "patientid"
+  )
+
+```
+
+# Create summary stats for the Table in stages
+
+```{r}
+
+#===========================================================
+# TABLE 1: Patient characteristics
+#===========================================================
+
+#-----------------------------------------------------------
+# 1. Individual treatment arms - pt no.s and sex
+#-----------------------------------------------------------
+
+table1_arms <- table1_ptlevel %>%
+  group_by(sid, rxarm_exp) %>%
+  summarise(
+    n = n(),
+    n_male = sum(as.numeric(sex) == 1),
+    pct_male = round(100 * n_male / n, 1),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_patients = round(
+      100 * n / if_else(sid == "VUSIG", 398, 574), 1
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 2. Pooled primaquine groups - pt no.s and sex
+#-----------------------------------------------------------
+
+table1_totals <- table1_ptlevel %>%
+  group_by(sid, pq_grp) %>%
+  summarise(
+    n = n(),
+    n_male = sum(as.numeric(sex) == 1),
+    pct_male = round(100 * n_male / n, 1),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_patients = round(
+      100 * n / if_else(sid == "VUSIG", 398, 574), 1
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 3. Check results
+#-----------------------------------------------------------
+
+table1_arms
+
+table1_totals
+
+
+#-----------------------------------------------------------
+# 4. Patient age: median (IQR) - to 1 d.p.
+#-----------------------------------------------------------
+
+# Individual treatment arms
+table1_arms_age <- table1_ptlevel %>%
+  group_by(sid, rxarm_exp) %>%
+  summarise(
+    age_median = median(age, na.rm = TRUE),
+    age_q25 = quantile(age, 0.25, na.rm = TRUE),
+    age_q75 = quantile(age, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    age_summary = sprintf(
+      "%.1f (%.1f-%.1f)",
+      age_median, age_q25, age_q75
+    )
+  )
+
+# Pooled primaquine groups
+table1_totals_age <- table1_ptlevel %>%
+  group_by(sid, pq_grp) %>%
+  summarise(
+    age_median = median(age, na.rm = TRUE),
+    age_q25 = quantile(age, 0.25, na.rm = TRUE),
+    age_q75 = quantile(age, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    age_summary = sprintf(
+      "%.1f (%.1f-%.1f)",
+      age_median, age_q25, age_q75
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 5. Add age summaries to existing data frames
+#-----------------------------------------------------------
+
+table1_arms <- table1_arms %>%
+  left_join(
+    table1_arms_age %>%
+      select(sid, rxarm_exp, age_summary),
+    by = c("sid", "rxarm_exp")
+  )
+
+table1_totals <- table1_totals %>%
+  left_join(
+    table1_totals_age %>%
+      select(sid, pq_grp, age_summary),
+    by = c("sid", "pq_grp")
+  )
+
+
+#-----------------------------------------------------------
+# 6. Check results
+#-----------------------------------------------------------
+
+table1_arms
+
+table1_totals
+
+
+#-----------------------------------------------------------
+# 7. Baseline P. vivax parasitaemia:
+#    Geometric mean (95% normal range)
+#-----------------------------------------------------------
+
+# Function to calculate geometric mean and 95% normal range
+summarise_parasitaemia <- function(x) {
+
+  # Exclude missing and non-positive values
+  x <- x[!is.na(x) & x > 0]
+
+  if (length(x) < 2) return(NA_character_)
+
+  log_x <- log(x)
+
+  gm <- exp(mean(log_x))
+  lower <- exp(mean(log_x) - 1.96 * sd(log_x))
+  upper <- exp(mean(log_x) + 1.96 * sd(log_x))
+
+  sprintf(
+    "%s (%s-%s)",
+    format(round(gm), big.mark = ",", scientific = FALSE, trim = TRUE),
+    format(round(lower), big.mark = ",", scientific = FALSE, trim = TRUE),
+    format(round(upper), big.mark = ",", scientific = FALSE, trim = TRUE)
+  )
+}
+
+
+# Individual treatment arms
+table1_arms_para <- table1_ptlevel %>%
+  group_by(sid, rxarm_exp) %>%
+  summarise(
+    para_summary = summarise_parasitaemia(pvmicl),
+    .groups = "drop"
+  )
+
+
+# Pooled primaquine groups
+table1_totals_para <- table1_ptlevel %>%
+  group_by(sid, pq_grp) %>%
+  summarise(
+    para_summary = summarise_parasitaemia(pvmicl),
+    .groups = "drop"
+  )
+
+
+#-----------------------------------------------------------
+# 8. Add parasitaemia summaries to existing data frames
+#-----------------------------------------------------------
+
+table1_arms <- table1_arms %>%
+  left_join(
+    table1_arms_para,
+    by = c("sid", "rxarm_exp")
+  )
+
+table1_totals <- table1_totals %>%
+  left_join(
+    table1_totals_para,
+    by = c("sid", "pq_grp")
+  )
+
+
+#-----------------------------------------------------------
+# 9. Check results
+#-----------------------------------------------------------
+
+table1_arms
+
+table1_totals
+
+
+#-----------------------------------------------------------
+# 10. First P. vivax recurrence:
+#     Number (%) and time to recurrence, median (IQR)
+#-----------------------------------------------------------
+
+# Function to calculate recurrence summaries
+summarise_recurrence <- function(data) {
+
+  n_total <- nrow(data)
+
+  # Patients with a first Pv recurrence
+  n_rec <- sum(data$Censored == 0, na.rm = TRUE)
+
+  pct_rec <- 100 * n_rec / n_total
+
+  # Time to first Pv recurrence (only uncensored patients)
+  rec_times <- data$Time_to_event[
+    !is.na(data$Censored) &
+      data$Censored == 0 &
+      !is.na(data$Time_to_event)
+  ]
+
+  # Format recurrence number and percentage
+  rec_summary <- sprintf(
+    "%d (%.1f%%)",
+    n_rec, pct_rec
+  )
+
+  # Format time to recurrence
+  time_summary <- if (length(rec_times) > 0) {
+    sprintf(
+      "%.1f (%.1f-%.1f)",
+      median(rec_times),
+      quantile(rec_times, 0.25),
+      quantile(rec_times, 0.75)
+    )
+  } else {
+    NA_character_
+  }
+
+  tibble(
+    n_rec = n_rec,
+    pct_rec = round(pct_rec, 1),
+    rec_summary = rec_summary,
+    time_summary = time_summary
+  )
+}
+
+
+#-----------------------------------------------------------
+# 11. Individual treatment arms
+#-----------------------------------------------------------
+
+table1_arms_rec <- table1_ptlevel %>%
+  group_by(sid, rxarm_exp) %>%
+  group_modify(~ summarise_recurrence(.x)) %>%
+  ungroup()
+
+
+#-----------------------------------------------------------
+# 12. Pooled primaquine groups
+#-----------------------------------------------------------
+
+table1_totals_rec <- table1_ptlevel %>%
+  group_by(sid, pq_grp) %>%
+  group_modify(~ summarise_recurrence(.x)) %>%
+  ungroup()
+
+
+#-----------------------------------------------------------
+# 13. Add recurrence summaries to existing data frames
+#-----------------------------------------------------------
+
+table1_arms <- table1_arms %>%
+  left_join(
+    table1_arms_rec,
+    by = c("sid", "rxarm_exp")
+  )
+
+table1_totals <- table1_totals %>%
+  left_join(
+    table1_totals_rec,
+    by = c("sid", "pq_grp")
+  )
+
+
+#-----------------------------------------------------------
+# 14. Check results
+#-----------------------------------------------------------
+
+table1_arms
+
+table1_totals
+
+```
+
+# Assemble the summary stats above into a Table
+
+```{r}
+
+#===========================================================
+# TABLE 1: Assemble and export to Word
+#===========================================================
+
+
+#-----------------------------------------------------------
+# 15. Prepare individual treatment arms
+#-----------------------------------------------------------
+
+table1_arms_final <- table1_arms %>%
+  mutate(
+    col_id = case_when(
+      sid == "VUSIG" & rxarm_exp == "CQ" ~ "OPRA_CQ",
+      sid == "VUSIG" & rxarm_exp == "AL" ~ "OPRA_AL",
+      sid == "VUSIG" & rxarm_exp == "CQ_PQ3.5 14d" ~ "OPRA_CQ_PQ",
+      sid == "VUSIG" & rxarm_exp == "AL_PQ3.5 14d" ~ "OPRA_AL_PQ",
+      sid == "EOGVV" & rxarm_exp == "CQ" ~ "IE_CQ",
+      sid == "EOGVV" & rxarm_exp == "CQ_PQ7 7d" ~ "IE_PQ7_7d",
+      sid == "EOGVV" & rxarm_exp == "CQ_PQ7 14d" ~ "IE_PQ7_14d",
+      TRUE ~ NA_character_
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 16. Prepare pooled treatment groups
+#-----------------------------------------------------------
+
+table1_totals_final <- table1_totals %>%
+  mutate(
+    col_id = case_when(
+      sid == "VUSIG" & pq_grp == "No primaquine" ~ "OPRA_NoPQ",
+      sid == "VUSIG" & pq_grp == "Low-dose primaquine" ~ "OPRA_PQ",
+      sid == "EOGVV" & pq_grp == "High-dose primaquine" ~ "IE_PQ",
+      TRUE ~ NA_character_
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 17. Combine individual arms and pooled groups
+#-----------------------------------------------------------
+
+table1_combined <- bind_rows(
+  table1_arms_final,
+  table1_totals_final
+) %>%
+  filter(!is.na(col_id)) %>%
+  mutate(
+    patients_summary = sprintf(
+      "%d (%.1f%%)", n, pct_patients
+    ),
+    male_summary = sprintf(
+      "%d (%.1f%%)", n_male, pct_male
+    )
+  ) %>%
+  select(
+    col_id,
+    patients_summary,
+    male_summary,
+    age_summary,
+    para_summary,
+    rec_summary,
+    time_summary
+  )
+
+
+#-----------------------------------------------------------
+# 18. Convert to wide table
+#-----------------------------------------------------------
+
+table1_wide <- table1_combined %>%
+  pivot_longer(
+    cols = -col_id,
+    names_to = "Characteristic",
+    values_to = "Value"
+  ) %>%
+  pivot_wider(
+    names_from = col_id,
+    values_from = Value
+  ) %>%
+  mutate(
+    Characteristic = factor(
+      Characteristic,
+      levels = c(
+        "patients_summary",
+        "male_summary",
+        "age_summary",
+        "para_summary",
+        "rec_summary",
+        "time_summary"
+      ),
+      labels = c(
+        "Patients, n (%)",
+        "Male patients, n (%)",
+        "Patient age in years, median (IQR)",
+        "P. vivax parasites per µL at enrolment, geometric mean (95% normal range)",
+        "Patients with a first P. vivax recurrence*, n (%)",
+        "Time to the first P. vivax recurrence* in days, median (IQR)"
+      )
+    )
+  ) %>%
+  arrange(Characteristic) %>%
+  select(
+    Characteristic,
+    OPRA_CQ,
+    OPRA_AL,
+    OPRA_NoPQ,
+    OPRA_CQ_PQ,
+    OPRA_AL_PQ,
+    OPRA_PQ,
+    IE_CQ,
+    IE_PQ7_7d,
+    IE_PQ7_14d,
+    IE_PQ
+  )
+
+
+#-----------------------------------------------------------
+# 19. Create formatted flextable
+#-----------------------------------------------------------
+
+table1_ft <- flextable(table1_wide)
+
+# Treatment arm headings
+table1_ft <- set_header_labels(
+  table1_ft,
+  Characteristic = "",
+  OPRA_CQ = "CQ",
+  OPRA_AL = "AL",
+  OPRA_NoPQ = "Total\n(No PQ)",
+  OPRA_CQ_PQ = "CQ+PQ3.5\n14d",
+  OPRA_AL_PQ = "AL+PQ3.5\n14d",
+  OPRA_PQ = "Total\n(Low-dose PQ)",
+  IE_CQ = "CQ\n(No PQ)",
+  IE_PQ7_7d = "CQ+PQ7\n7d",
+  IE_PQ7_14d = "CQ+PQ7\n14d",
+  IE_PQ = "Total\n(High-dose PQ)"
+)
+
+# Add trial headings above treatment headings
+table1_ft <- add_header_row(
+  table1_ft,
+  values = c(
+    "",
+    "OPRA (N=398)",
+    "IMPROV Ethiopia (N=574)"
+  ),
+  colwidths = c(1, 6, 4),
+  top = TRUE
+)
+
+# Basic formatting
+table1_ft <- table1_ft %>%
+  theme_booktabs() %>%
+  fontsize(size = 8, part = "all") %>%
+  font(fontname = "Arial", part = "all") %>%
+  align(j = 2:11, align = "center", part = "all") %>%
+  align(j = 1, align = "left", part = "all") %>%
+  valign(valign = "center", part = "all") %>%
+  padding(padding = 4, part = "all")
+
+# Bold pooled treatment group columns and IMPROV CQ (No PQ)
+table1_ft <- bold(
+  table1_ft,
+  j = c("OPRA_NoPQ", "OPRA_PQ", "IE_CQ", "IE_PQ"),
+  part = "all"
+)
+
+# Bold column headings
+table1_ft <- bold(table1_ft, part = "header")
+
+# Set column widths
+table1_ft <- width(
+  table1_ft,
+  j = 1,
+  width = 2.8
+)
+
+table1_ft <- width(
+  table1_ft,
+  j = 2:11,
+  width = 1.05
+)
+
+# Adjust row heights
+table1_ft <- height_all(table1_ft, height = 0.45)
+
+# Allow rows to expand for long text
+table1_ft <- hrule(table1_ft, rule = "atleast")
+
+# View table
+table1_ft
+
+
+#-----------------------------------------------------------
+# 20. Export to Word
+#-----------------------------------------------------------
+
+save_as_docx(
+  "Table 1. Patient characteristics" = table1_ft,
+  path = "Saved figures as PNG files/Table_1.docx",
+  pr_section = prop_section(
+    page_size = page_size(
+      orient = "landscape",
+      width = 11.69,
+      height = 8.27
+    ),
+    page_margins = page_mar(
+      top = 0.6,
+      bottom = 0.6,
+      left = 0.5,
+      right = 0.5
+    )
+  )
+)
+
+```
+

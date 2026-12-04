@@ -1,0 +1,1373 @@
+---
+title: "Genetic_Data_Analysis_IE_firstevent_bysite"
+author: "Emily Groves"
+date: "2026-05-07"
+output: html_document
+---
+
+### Summary of the analyses in and outputs produced by this Rmd file
+
+For IMPROV Ethiopia, with Arba Minch (AM) and Metahara (MH) analysed separately:
+
+- the MOIRE-based site-specific population allele frequencies and per-marker effective cardinality
+- Dcifer-based relatedness between pairs of enrolment infections and between enrolment and first recurrent infections
+- the Pv3Rs probabilities of treatment failure using uniform priors (genetic-only model) and using time-to-recurrence model-generated priors (combined models)
+- the counts of patients and infections analysed (Figure 1)
+- the patient-level dataset for the weighted Kaplan-Meier and Cox analyses
+- the Pv3Rs false-failure analysis
+
+**Inputs and outputs.**
+All inputs are read from `data_dir` and `rdata_dir`, set in the `setup` chunk.
+Nothing is written unless `SAVE_OUTPUTS = TRUE`; outputs then go to `rdata_dir`.
+Long computations are controlled by the `RUN_*` flags. When a flag is `FALSE`, the pre-computed result is loaded from `rdata_dir`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+### Set up
+
+# Load required packages
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(dcifer)
+
+
+### Inputs and outputs
+
+# Location of raw data inputs
+data_dir  <- "../Data"
+
+# Location of computed inputs and outputs
+rdata_dir <- "../RData"
+
+
+# Write outputs (.RData) to rdata_dir? FALSE = write nothing.
+# N.B. TRUE overwrites any existing files of the same name in rdata_dir.
+SAVE_OUTPUTS <- FALSE
+
+save_output <- function(objects, file) {
+  if (SAVE_OUTPUTS) save(list = objects, file = file, envir = parent.frame())
+}
+
+
+### Long computations: TRUE = run; FALSE = load pre-computed results from rdata_dir
+RUN_MOIRE    <- FALSE  # MOIRE allele frequency estimation
+RUN_Pv3Rs    <- FALSE  # Pv3Rs on enrolment-first recurrence pairs
+Run_probs    <- FALSE  # Pv3Rs on 1000 random pairs of enrolment infections per site - run on an HPC (see README.md); FALSE combines the saved 50-pair chunks
+Run_min_prob <- FALSE  # minimum (irreducible) P(failure) for the 1000 pairs; needs maxima_cumnMOI9.RData from Pv3Rs_maxima_cumnMOI9.Rmd
+
+# N.B. the Dcifer relatedness estimates are always computed
+
+```
+
+# Load and subset the data
+
+```{r}
+
+# Clinical data plus microhaplotype data that passed the bioinformatics filtering thresholds:
+#   - rmindel=T                       Remove alleles with indels
+#   - allele_count_cutoff=5           The min. no. of paired reads per allele at a locus in a sample
+#   - allele proportion=0.05          Each allele's no. paired reads must be >=5% of the paired reads of the major allele seen at that locus in that sample
+#   - nsample_per_allele_cutoff=5     An allele must appear in >=5 samples
+#   - minimum_total_cutoff=50         In each sample, every locus must have at least 50 total paired reads
+#   - minimum_nloci=55                All samples must have >=55 loci that pass at these thresholds
+
+# One row per allele detected at a given locus in a given sample.
+dat <- haven::read_dta(file.path(data_dir, "Streamlined clinical and filtered microhap allele data - 18-03-26_episodefirstevent.dta"))
+
+# Time-to-first event data with the time-to-recurrence (TTE) model results:
+#   - per first symptomatic recurrence, the mean, 2.5th, and 97.5th centiles of 1000 posterior draws for P(failure) and P(reinfection)
+#   - per censored observation, the same for a hypothetical future first recurrence (N.B. these are not used in downstream analyses)
+load(file.path(rdata_dir, "TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData"))
+
+
+# n=3 IMPROV patients have a genotyped sample labelled as a first recurrence (episode = 2), but no first symptomatic P. vivax recurrence is recorded for them in the time-to-first event data (Censored = 1).
+# Therefore drop these genotyped first-recurrence samples.
+IE_pts_no_recorded_firstrec <- Mod0_ThetaEstimates_IE_firstevent %>%
+  filter(Censored == 1) %>%
+  distinct(patientid) %>%
+  pull(patientid)
+drop_unrecorded_rec1 <- dat$study == "IMPROV" & !is.na(dat$episode) & dat$episode == 2 &
+  dat$patientid %in% IE_pts_no_recorded_firstrec
+dat %>%
+  filter(drop_unrecorded_rec1) %>%
+  summarise(n_patients = n_distinct(patientid), n_samples = n_distinct(sample_id)) # 3 patients, 3 samples
+dat <- dat[!drop_unrecorded_rec1, ]
+
+
+# Subset to IMPROV Ethiopia and add the PQ variable
+# N.B. the n=4 patients treated with CQ_PQ6 8W are not in the time-to-event data and are not included in downstream analyses, but their enrolment infections contribute to the allele frequency estimates
+IE <- dat %>%
+  filter(study == "IMPROV") %>%
+  mutate(
+    PQ = case_when(
+      rxarm_exp %in% c("CQ") ~ 0,
+      rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d", "CQ_PQ6 8W") ~ 1)
+  )
+length(unique(IE$patientid)) # 444 patients with parasite genetic data
+length(unique(IE$sample_id)) # 602 samples
+table(IE$rxarm_exp, IE$PQ, useNA = "ifany")
+
+# Subset by site
+IE_AM <- IE %>% filter(sitecat == 13) # Arba Minch
+IE_MH <- IE %>% filter(sitecat == 80) # Metahara
+
+# Enrolment (day 0) infections by site
+IE_AM_day0 <- dat %>%
+  filter(study == "IMPROV",
+         sitecat == 13,
+         !is.na(dayofobs),
+         dayofobs == 0)
+length(unique(IE_AM_day0$sample_id)) # 361 enrolment infections genotyped and passed filtering
+
+IE_MH_day0 <- dat %>%
+  filter(study == "IMPROV",
+         sitecat == 80,
+         !is.na(dayofobs),
+         dayofobs == 0)
+length(unique(IE_MH_day0$sample_id)) # 71 enrolment infections genotyped and passed filtering
+
+save_output("IE_AM_day0", file.path(rdata_dir, "Genetic_data/IE_AM_day0.RData"))
+save_output("IE_MH_day0", file.path(rdata_dir, "Genetic_data/IE_MH_day0.RData"))
+
+```
+
+# Population allele frequencies (MOIRE)
+
+```{r}
+
+### Estimate site-specific population allele frequencies (PAFs) with MOIRE:
+###   - using each site's enrolment infections only
+###   - adding a frequency of 0.0001 for alleles seen only in recurrences
+###   - then renormalising so frequencies sum to 1 per locus
+
+run_or_load_moire <- function(day0_data, site) {
+  object_name <- paste0("moire_results_IE_", site, "_day0")
+  file <- file.path(rdata_dir, paste0("Genetic_data/", object_name, ".RData"))
+
+  if (RUN_MOIRE) {
+
+    # MOIRE's input format: one row per sample-locus-allele
+    moire_day0 <- day0_data %>%
+      select(sample_id, locus = locus_new, allele = allele_new) %>%
+      distinct()
+
+    data <- load_long_form_data(moire_day0, warn_uninformative = TRUE)
+
+    # N.B. The manuscript results used moire 3.5.0, which seeds its sampler from the system's random
+    # device and ignores set.seed(), so they cannot be regenerated exactly; a re-run (with any moire
+    # version) gives slightly different allele frequencies. Thus downstream results that depend on
+    # these frequencies will be minorly different (Pv3Rs-generated probabilities, relatedness estimates,
+    # and the results of the reinfection-adjusted treatment efficacy analyses)
+    tic()
+    set.seed(123)
+    results <- moire::run_mcmc(
+      data,
+      is_missing = data$is_missing,
+      burnin = 10000,
+      samples_per_chain = 1000,
+      thin = 1,
+      verbose = TRUE,
+      num_chains = 1,
+      num_cores = 1
+    )
+    toc()
+
+    assign(object_name, results)
+    save_output(object_name, file)
+
+  } else {
+    env <- new.env()
+    load(file, envir = env)
+    results <- get(object_name, envir = env)
+  }
+
+  results
+}
+
+# AM: keeps 91 of 93 loci for n=361 samples (removes monomorphic loci 28 and 57)
+moire_results_IE_AM_day0 <- run_or_load_moire(IE_AM_day0, "AM")
+
+# MH: keeps 90 of 93 loci for n=71 samples (removes monomorphic loci 20, 28 and 65)
+moire_results_IE_MH_day0 <- run_or_load_moire(IE_MH_day0, "MH")
+
+
+### Final PAFs: day 0 posterior mean frequencies plus 0.0001 for recurrence-only alleles, renormalised per locus
+make_PAFs <- function(moire_results, site_data) {
+
+  day0_af <- moire::summarize_allele_freqs(moire_results) %>%
+    select(locus, allele, freq = post_allele_freqs_mean) %>%
+    mutate(freq = as.numeric(freq))
+  stopifnot(!any(is.na(day0_af$freq)))
+
+  # All alleles seen at the site
+  all_af <- site_data %>%
+    select(locus_new, allele_new) %>%
+    distinct() %>%
+    rename(
+      locus  = locus_new,
+      allele = allele_new
+    )
+
+  # Alleles seen in recurrences but not in any day 0 infection
+  rec_only <- anti_join(all_af, day0_af, by = c("locus", "allele"))
+  message(nrow(rec_only), " recurrence-only alleles")
+
+  pseudo_rows <- rec_only %>%
+    mutate(freq = 0.0001)
+
+  PAFs <- bind_rows(day0_af, pseudo_rows) %>%
+    group_by(locus) %>%
+    mutate(freq = freq / sum(freq, na.rm = TRUE)) %>%
+    ungroup()
+
+  # Check PAFs sum to 1 per locus
+  stopifnot(PAFs %>%
+              group_by(locus) %>%
+              summarise(sum_freq = sum(freq)) %>%
+              filter(abs(sum_freq - 1) > 1e-8) %>%
+              nrow() == 0)
+
+  PAFs
+}
+
+IE_AM_PAF_day0_smallrec <- make_PAFs(moire_results_IE_AM_day0, IE_AM) # 5 recurrence-only alleles
+IE_MH_PAF_day0_smallrec <- make_PAFs(moire_results_IE_MH_day0, IE_MH) # 3 recurrence-only alleles
+
+save_output("IE_AM_PAF_day0_smallrec", file.path(rdata_dir, "Genetic_data/IE_AM_PAF_day0_smallrec.RData"))
+save_output("IE_MH_PAF_day0_smallrec", file.path(rdata_dir, "Genetic_data/IE_MH_PAF_day0_smallrec.RData"))
+
+```
+
+# Per-marker effective cardinality
+
+```{r}
+
+### Effective cardinality per marker = 1 / sum(allele frequency^2)
+
+summarise_Keff <- function(PAFs) {
+  PAFs %>%
+    group_by(locus) %>%
+    summarise(
+      K_eff = 1 / sum(freq^2, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    summarise(
+      n_markers = n(),
+      median_K = median(K_eff),
+      min_K = min(K_eff),
+      max_K = max(K_eff),
+      n_K_ge3 = sum(K_eff >= 3),
+      prop_K_ge3 = mean(K_eff >= 3)
+    )
+}
+
+bind_rows(
+  AM = summarise_Keff(IE_AM_PAF_day0_smallrec),
+  MH = summarise_Keff(IE_MH_PAF_day0_smallrec),
+  .id = "site"
+)
+
+```
+
+# Relatedness between pairs of enrolment infections (Dcifer)
+
+```{r}
+
+### Pairwise %IBD between all enrolment infections at each site - the background relatedness distributions
+
+# PAFs in Dcifer's format
+PAFs_for_dcifer <- function(PAFs) {
+  PAFs %>%
+    group_by(locus) %>%
+    summarise(freqs = list(setNames(freq, allele)), .groups = "drop") %>%
+    deframe()
+}
+
+afreq_AM <- PAFs_for_dcifer(IE_AM_PAF_day0_smallrec)
+afreq_MH <- PAFs_for_dcifer(IE_MH_PAF_day0_smallrec)
+
+
+# Tidy the Dcifer output into one row per unordered pair of infections
+pick_non_na <- function(x) {
+  x2 <- x[!is.na(x)]
+  if (length(x2)) x2[1] else NA_real_
+}
+
+tidy_ibdDat <- function(ibd) {
+  as.data.frame(ibd) %>%
+    rownames_to_column(var = "sample1") %>%
+    pivot_longer(cols = -sample1,
+                 names_to = "sample2_metric",
+                 values_to = "value") %>%
+    extract(col = sample2_metric,
+            into = c("sample2", "metric"),
+            regex = "^(.*)\\.([^.]+)$") %>%
+    mutate(value = as.numeric(value)) %>%
+    pivot_wider(names_from = metric, values_from = value) %>%
+    filter(sample1 != sample2) %>%
+    mutate(
+      pair_a = pmin(sample1, sample2),
+      pair_b = pmax(sample1, sample2)
+    ) %>%
+    group_by(pair_a, pair_b) %>%
+    summarise(across(where(is.numeric), pick_non_na),
+              .groups = "drop") %>%
+    rename(sample_1 = pair_a, sample_2 = pair_b)
+}
+
+# Relatedness between all pairs of enrolment infections at a site
+day0_IBD <- function(day0_data, afreq) {
+  dsmp <- day0_data %>%
+    select(
+      sampleID = sample_id,
+      locus    = locus_new,
+      allele   = allele_new
+    ) %>%
+    formatDat(svar = "sampleID", lvar = "locus", avar = "allele")
+
+  # Naive COI per infection (as for Pv3Rs)
+  coi <- getCOI(dsmp, lrank = 1)
+
+  message(choose(length(dsmp), 2), " pairwise comparisons")
+
+  tic()
+  ibd <- ibdDat(dsmp, coi, afreq, pval = TRUE, confint = TRUE,
+                rnull = 0, alpha = 0.05, nr = 1000)
+  toc()
+
+  tidy_ibdDat(ibd)
+}
+
+IE_AM_day0_IBD <- day0_IBD(IE_AM_day0, afreq_AM) # 64,980 pairwise comparisons
+IE_MH_day0_IBD <- day0_IBD(IE_MH_day0, afreq_MH) # 2,485 pairwise comparisons
+
+save_output("IE_AM_day0_IBD", file.path(rdata_dir, "Genetic_data/IE_AM_day0_IBD.RData"))
+save_output("IE_MH_day0_IBD", file.path(rdata_dir, "Genetic_data/IE_MH_day0_IBD.RData"))
+
+
+# 95th percentile of the background relatedness distribution at each site
+q95_AM <- quantile(IE_AM_day0_IBD$estimate, 0.95, na.rm = TRUE)
+q95_MH <- quantile(IE_MH_day0_IBD$estimate, 0.95, na.rm = TRUE)
+q95_AM
+q95_MH
+
+```
+
+# Prepare the enrolment-first recurrence pairs for Pv3Rs
+
+```{r}
+
+### Build the Pv3Rs data input (y) for one patient
+#   - episodes ordered chronologically and named by Episode_Identifier
+#   - each episode is a named list of markers; NA if the marker has no data in that episode
+make_y_for_patient <- function(df, patient_id) {
+
+  d <- df[df$patientid == patient_id, ]
+  if (nrow(d) == 0) stop("No rows for that patient.")
+
+  sample_order <- d %>%
+    arrange(dayofobs) %>%
+    pull(Episode_Identifier) %>%
+    unique()
+
+  all_markers <- sort(unique(df$locus_new))
+
+  y <- lapply(sample_order, function(samp) {
+    d_samp <- d[d$Episode_Identifier == samp, ]
+    episode <- lapply(all_markers, function(marker) {
+      alleles <- unique(d_samp$allele_new[d_samp$locus_new == marker])
+      alleles <- alleles[!is.na(alleles)]
+      if (length(alleles) == 0) return(NA_character_)
+      as.character(alleles)
+    })
+    names(episode) <- all_markers
+    episode
+  })
+
+  names(y) <- sample_order
+  y
+}
+
+
+### Genetic data for patients with a genotyped day 0 infection and a genotyped first recurrence (episode = 2)
+day0_rec1_data <- function(site_data) {
+  sample_level <- site_data %>%
+    distinct(patientid, sample_id, dayofobs, episode)
+
+  patients_day0_rec1 <- sample_level %>%
+    group_by(patientid) %>%
+    summarise(
+      has_day0 = any(dayofobs == 0, na.rm = TRUE),
+      has_rec1 = any(episode == 2, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    filter(has_day0, has_rec1) %>%
+    pull(patientid)
+
+  samples_day0_rec1 <- sample_level %>%
+    filter(
+      patientid %in% patients_day0_rec1,
+      dayofobs == 0 | episode == 2
+    ) %>%
+    select(patientid, sample_id)
+
+  site_data %>%
+    semi_join(samples_day0_rec1, by = c("patientid", "sample_id"))
+}
+
+IE_AM_day0_rec1 <- day0_rec1_data(IE_AM)
+IE_MH_day0_rec1 <- day0_rec1_data(IE_MH)
+
+n_distinct(IE_AM_day0_rec1$patientid) # 67
+n_distinct(IE_MH_day0_rec1$patientid) # 2
+
+save_output("IE_AM_day0_rec1", file.path(rdata_dir, "Genetic_data/IE_AM_day0_rec1.RData"))
+save_output("IE_MH_day0_rec1", file.path(rdata_dir, "Genetic_data/IE_MH_day0_rec1.RData"))
+
+
+### Pv3Rs data inputs (ys) for each patient with a day0-rec1 pair
+make_ys <- function(day0_rec1) {
+  pids <- day0_rec1 %>% distinct(patientid) %>% arrange(patientid) %>% pull(patientid)
+  ys <- lapply(pids, function(pid) make_y_for_patient(day0_rec1, pid))
+  names(ys) <- pids
+  ys
+}
+
+IE_AM_ys_day0_rec1 <- make_ys(IE_AM_day0_rec1)
+IE_MH_ys_day0_rec1 <- make_ys(IE_MH_day0_rec1)
+
+save_output("IE_AM_ys_day0_rec1", file.path(rdata_dir, "Genetic_data/IE_AM_ys_day0_rec1.RData"))
+save_output("IE_MH_ys_day0_rec1", file.path(rdata_dir, "Genetic_data/IE_MH_ys_day0_rec1.RData"))
+
+
+### Pv3Rs allele frequency inputs (fs)
+make_fs <- function(PAFs) {
+  lapply(
+    split(seq_len(nrow(PAFs)), PAFs$locus),
+    function(idx) {
+      v <- PAFs$freq[idx]
+      names(v) <- as.character(PAFs$allele[idx])
+      v
+    }
+  )
+}
+
+IE_AM_fs <- make_fs(IE_AM_PAF_day0_smallrec)
+IE_MH_fs <- make_fs(IE_MH_PAF_day0_smallrec)
+length(IE_AM_fs) # 93
+length(IE_MH_fs) # 93
+
+save_output("IE_AM_fs", file.path(rdata_dir, "Genetic_data/IE_AM_fs.RData"))
+save_output("IE_MH_fs", file.path(rdata_dir, "Genetic_data/IE_MH_fs.RData"))
+
+
+### Cumulative naive MOI across the day0-rec1 pair
+pt_nMOI_sum <- function(y) sum(Pv3Rs::determine_MOIs(y))
+
+add_pt_nMOI_sum <- function(day0_rec1) {
+  pt_nMOI <- data.frame(
+    patientid = unique(day0_rec1$patientid),
+    pt_nMOI_sum = sapply(unique(day0_rec1$patientid), function(pid) {
+      pt_nMOI_sum(make_y_for_patient(day0_rec1, pid))
+    }),
+    stringsAsFactors = FALSE
+  )
+  day0_rec1 %>%
+    left_join(pt_nMOI, by = "patientid")
+}
+
+IE_AM_day0_rec1 <- add_pt_nMOI_sum(IE_AM_day0_rec1)
+IE_MH_day0_rec1 <- add_pt_nMOI_sum(IE_MH_day0_rec1)
+
+# Both sites together
+IE_day0_rec1 <- bind_rows(
+  IE_AM_day0_rec1,
+  IE_MH_day0_rec1
+)
+
+```
+
+# Run Pv3Rs with uniform priors (genetic-only model)
+
+```{r}
+
+### Prior of 0 on recrudescence, 0.5 on relapse, and 0.5 on reinfection
+prior_no_C <- matrix(
+  c(0, 0.5, 0.5),
+  nrow = 1,
+  ncol = 3,
+  dimnames = list(NULL, c("C", "L", "I"))
+)
+
+
+### Run Pv3Rs on each day0-rec1 pair with a cumulative naive MOI <= 9
+# Checkpointing (when SAVE_OUTPUTS = TRUE): each patient's result is saved to
+# rdata_dir/Genetic_data/Pv3Rs_checkpoints/<checkpoint_name>/ as soon as it is computed, and
+# patients already saved there are loaded rather than recomputed. An interrupted run can
+# therefore be restarted without losing completed patients. Results are identical either way.
+# Delete the checkpoint folder to force a full recomputation (e.g. if the inputs change).
+# Errors are not checkpointed, so they are retried on a re-run.
+run_Pv3Rs_day0_rec1 <- function(ys, fs, prior_for_patient, checkpoint_name) {
+  checkpoint_dir <- file.path(rdata_dir, "Genetic_data/Pv3Rs_checkpoints", checkpoint_name)
+  if (SAVE_OUTPUTS) dir.create(checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+  results_all <- list()
+  for (pid in names(ys)) {
+    checkpoint_file <- file.path(checkpoint_dir, paste0(gsub("[^A-Za-z0-9_.-]", "_", pid), ".rds"))
+    if (SAVE_OUTPUTS && file.exists(checkpoint_file)) {
+      results_all[[pid]] <- readRDS(checkpoint_file)
+      next
+    }
+    y_obj <- ys[[pid]]
+    s <- pt_nMOI_sum(y_obj)
+    if (s > 9) {
+      message(sprintf("Skipping %s (sum min MOIs = %d > 9 — too expensive)", pid, s))
+      results_all[[pid]] <- list(skipped = TRUE, min_MOI_sum = s)
+    } else {
+      res <- tryCatch(
+        suppressWarnings(Pv3Rs::compute_posterior(
+          y = y_obj,
+          fs = fs,
+          prior = prior_for_patient(pid),
+          progress.bar = FALSE
+        )),
+        error = function(e) list(error = conditionMessage(e))
+      )
+      results_all[[pid]] <- list(skipped = FALSE, min_MOI_sum = s, result = res)
+    }
+    is_error <- is.list(results_all[[pid]]$result) && !is.null(results_all[[pid]]$result$error)
+    if (SAVE_OUTPUTS && !is_error) saveRDS(results_all[[pid]], checkpoint_file)
+  }
+  results_all
+}
+
+if (RUN_Pv3Rs) {
+  tic()
+  IE_AM_Pv3Rs_results_firstevent <- run_Pv3Rs_day0_rec1(IE_AM_ys_day0_rec1, IE_AM_fs, function(pid) prior_no_C, "IE_AM_uniform_priors")
+  IE_MH_Pv3Rs_results_firstevent <- run_Pv3Rs_day0_rec1(IE_MH_ys_day0_rec1, IE_MH_fs, function(pid) prior_no_C, "IE_MH_uniform_priors")
+  toc()
+  save_output("IE_AM_Pv3Rs_results_firstevent", file.path(rdata_dir, "Genetic_data/IE_AM_Pv3Rs_results_firstevent.RData"))
+  save_output("IE_MH_Pv3Rs_results_firstevent", file.path(rdata_dir, "Genetic_data/IE_MH_Pv3Rs_results_firstevent.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/IE_AM_Pv3Rs_results_firstevent.RData"))
+  load(file.path(rdata_dir, "Genetic_data/IE_MH_Pv3Rs_results_firstevent.RData"))
+}
+
+table(sapply(IE_AM_Pv3Rs_results_firstevent, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# AM: 60 run, 7 skipped (cumulative nMOI > 9)
+table(sapply(IE_MH_Pv3Rs_results_firstevent, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# MH: 2 run, 0 skipped
+
+# Both sites together
+stopifnot(length(intersect(names(IE_AM_Pv3Rs_results_firstevent), names(IE_MH_Pv3Rs_results_firstevent))) == 0)
+IE_Pv3Rs_results_firstevent_sitePAFs <- c(
+  IE_AM_Pv3Rs_results_firstevent,
+  IE_MH_Pv3Rs_results_firstevent
+)
+
+
+### Extract the marginal posterior probabilities into a data frame
+extract_all_marginals <- function(results) {
+  map_dfr(names(results), function(pid) {
+    entry <- results[[pid]]
+    if (isTRUE(entry$skipped)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = "skipped"))
+    }
+    if (is.list(entry$result) && !is.null(entry$result$error)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = paste0("error: ", entry$result$error)))
+    }
+    res <- entry$result
+    if (is.null(res) || is.null(res$marg)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = "no_marg"))
+    }
+    as.data.frame(as.matrix(res$marg), stringsAsFactors = FALSE) %>%
+      tibble::rownames_to_column(var = "episode") %>%
+      pivot_longer(-episode, names_to = "state", values_to = "prob") %>%
+      mutate(patientid = pid, note = NA_character_) %>%
+      select(patientid, episode, state, prob, note)
+  })
+}
+
+IE_firstevent_sitePAFs_marg_df <- extract_all_marginals(IE_Pv3Rs_results_firstevent_sitePAFs)
+
+# Sample-level variables added to the Pv3Rs results
+sample_vars <- function(day0_rec1) {
+  day0_rec1 %>%
+    select(
+      patientid, sample_id, dayofobs, nloci, pvmicl, sitecat, rxarm_exp, PQ,
+      episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+    ) %>%
+    distinct(patientid, sample_id, .keep_all = TRUE)
+}
+
+IE_day0_rec1_sample_vars <- bind_rows(
+  sample_vars(IE_AM_day0_rec1),
+  sample_vars(IE_MH_day0_rec1)
+) %>%
+  distinct(patientid, Episode_Identifier, .keep_all = TRUE)
+
+IE_Pv3Rs_probs_firstevent_sitePAFs <- IE_firstevent_sitePAFs_marg_df %>%
+  filter(!is.na(prob), state %in% c("L", "I")) %>%
+  select(-note) %>%
+  pivot_wider(names_from = state, values_from = prob) %>%
+  rename(
+    Episode_Identifier = episode,
+    Pv3Rs_only_prob_L_sitePAFs = L,
+    Pv3Rs_only_prob_I_sitePAFs = I
+  ) %>%
+  left_join(IE_day0_rec1_sample_vars, by = c("patientid", "Episode_Identifier")) %>%
+  arrange(patientid, dayofobs)
+
+
+### Pairs analysed under Pv3Rs by PQ group
+IE_firstevent_patient_run_status <- IE_firstevent_sitePAFs_marg_df %>%
+  left_join(IE_day0_rec1 %>% distinct(patientid, PQ), by = "patientid") %>%
+  group_by(patientid, PQ) %>%
+  summarise(run = any(!is.na(prob)), .groups = "drop")
+
+IE_firstevent_patient_run_status %>%
+  group_by(PQ) %>%
+  summarise(
+    total_patients = n(),
+    patients_run   = sum(run),
+    prop_run       = patients_run / total_patients
+  )
+# no PQ: 34/38 run; PQ: 28/31 run
+
+# Patients too computationally complex for Pv3Rs
+ids_not_run <- IE_firstevent_patient_run_status %>%
+  filter(!run) %>%
+  pull(patientid)
+
+```
+
+# Add the patients without a genetic model probability
+
+```{r}
+
+### Patients without a first recurrence (Censored = 1): patient-level rows only
+IE_no_rec1_pts <- Mod0_ThetaEstimates_IE_firstevent %>%
+  filter(Censored == 1) %>%
+  select(patientid, rxarm_exp, PQ, Time_since_enrolment, episode, Episode_Identifier) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(IE_Pv3Rs_probs_firstevent_sitePAFs %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L_sitePAFs = NA_real_,
+    Pv3Rs_only_prob_I_sitePAFs = NA_real_,
+    dayofobs = Time_since_enrolment,
+    sample_naive_MOI = NA_real_,
+    pt_nMOI_sum = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_only_prob_I_sitePAFs,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+IE_Pv3Rs_probs_firstevent_sitePAFs_allpts <- bind_rows(
+  IE_Pv3Rs_probs_firstevent_sitePAFs,
+  IE_no_rec1_pts
+)
+
+
+### Patients with a first recurrence but no genotyped day0-rec1 pair that passed filtering
+IE_rec1_pts_not_run <- Mod0_ThetaEstimates_IE_firstevent %>%
+  filter(Censored == 0) %>%
+  select(patientid, rxarm_exp, PQ, Time_since_enrolment, episode, Episode_Identifier) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(IE_day0_rec1 %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L_sitePAFs = NA_real_,
+    Pv3Rs_only_prob_I_sitePAFs = NA_real_,
+    dayofobs = Time_since_enrolment,
+    sample_naive_MOI = NA_real_,
+    pt_nMOI_sum = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_only_prob_I_sitePAFs,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+stopifnot(!any(duplicated(IE_rec1_pts_not_run$patientid)))
+
+# Fill in sample_id, nloci and Episode_Identifier from the genetic data where available
+IE_firstevent_check <- IE %>%
+  group_by(patientid, dayofobs) %>%
+  summarise(
+    n_sample_id = n_distinct(sample_id[!is.na(sample_id)]),
+    n_nloci = n_distinct(nloci[!is.na(nloci)]),
+    .groups = "drop"
+  )
+stopifnot(!any(IE_firstevent_check$n_sample_id > 1 | IE_firstevent_check$n_nloci > 1))
+
+IE_firstevent_lookup <- IE %>%
+  group_by(patientid, dayofobs) %>%
+  summarise(
+    sample_id_from_IE = first(na.omit(sample_id)),
+    nloci_from_IE = first(na.omit(nloci)),
+    Episode_Identifier_from_IE = first(na.omit(Episode_Identifier)),
+    .groups = "drop"
+  )
+
+IE_rec1_pts_not_run <- IE_rec1_pts_not_run %>%
+  left_join(IE_firstevent_lookup, by = c("patientid", "dayofobs")) %>%
+  mutate(
+    sample_id = coalesce(sample_id, sample_id_from_IE),
+    nloci = coalesce(nloci, nloci_from_IE),
+    Episode_Identifier = coalesce(Episode_Identifier, Episode_Identifier_from_IE)
+  ) %>%
+  select(-sample_id_from_IE, -nloci_from_IE, -Episode_Identifier_from_IE)
+
+IE_Pv3Rs_probs_firstevent_sitePAFs_allpts <- bind_rows(
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allpts,
+  IE_rec1_pts_not_run
+)
+
+
+### Patients with a genotyped day0-rec1 pair too computationally complex for Pv3Rs (cumulative nMOI > 9)
+IE_rec1_pts_noPv3Rs <- IE_day0_rec1 %>%
+  filter(pt_nMOI_sum > 9) %>%
+  select(patientid, rxarm_exp, PQ, pt_nMOI_sum) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(IE_Pv3Rs_probs_firstevent_sitePAFs_allpts %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L_sitePAFs = NA_real_,
+    Pv3Rs_only_prob_I_sitePAFs = NA_real_,
+    dayofobs = NA_real_,
+    episode = NA,
+    Episode_Identifier = NA,
+    sample_naive_MOI = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_only_prob_I_sitePAFs,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+IE_Pv3Rs_probs_firstevent_sitePAFs_allpts <- bind_rows(
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allpts,
+  IE_rec1_pts_noPv3Rs
+)
+
+# Add the Censored variable (one row per patient)
+IE_Pv3Rs_probs_firstevent_sitePAFs_allpts <- IE_Pv3Rs_probs_firstevent_sitePAFs_allpts %>%
+  left_join(
+    Mod0_ThetaEstimates_IE_firstevent %>%
+      select(patientid, Censored) %>%
+      distinct(patientid, .keep_all = TRUE),
+    by = "patientid"
+  )
+
+```
+
+# Run Pv3Rs with time-to-recurrence priors (combined models)
+
+```{r}
+
+### One prior row per first recurrence: C = 0, L = TTE P(failure), I = TTE P(reinfection)
+IE_ttoe_recs <- Mod0_ThetaEstimates_IE_firstevent %>%
+  filter(Censored == 0) %>%
+  arrange(patientid, Time_since_enrolment, Episode_Identifier) %>%
+  group_by(patientid)
+
+IE_prior_mats_firstevent <- IE_ttoe_recs %>%
+  group_map(~ {
+    prior_mat <- cbind(
+      C = rep(0, nrow(.x)),
+      L = .x$Relapse_mean_theta,
+      I = .x$ReInfection_mean_theta
+    )
+    rownames(prior_mat) <- .x$Episode_Identifier
+    prior_mat / rowSums(prior_mat)
+  })
+names(IE_prior_mats_firstevent) <- IE_ttoe_recs %>%
+  group_keys() %>%
+  pull(patientid)
+
+# Each patient's prior matrix should have exactly one row (one first recurrence)
+stopifnot(all(sapply(IE_prior_mats_firstevent[c(names(IE_AM_ys_day0_rec1), names(IE_MH_ys_day0_rec1))], nrow) == 1))
+
+if (RUN_Pv3Rs) {
+  tic()
+  IE_AM_Pv3Rs_results_firstevent_ttoepriors <- run_Pv3Rs_day0_rec1(IE_AM_ys_day0_rec1, IE_AM_fs, function(pid) IE_prior_mats_firstevent[[pid]], "IE_AM_TTE_priors")
+  IE_MH_Pv3Rs_results_firstevent_ttoepriors <- run_Pv3Rs_day0_rec1(IE_MH_ys_day0_rec1, IE_MH_fs, function(pid) IE_prior_mats_firstevent[[pid]], "IE_MH_TTE_priors")
+  toc()
+  save_output("IE_AM_Pv3Rs_results_firstevent_ttoepriors", file.path(rdata_dir, "Genetic_data/IE_AM_Pv3Rs_results_firstevent_ttoepriors.RData"))
+  save_output("IE_MH_Pv3Rs_results_firstevent_ttoepriors", file.path(rdata_dir, "Genetic_data/IE_MH_Pv3Rs_results_firstevent_ttoepriors.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/IE_AM_Pv3Rs_results_firstevent_ttoepriors.RData"))
+  load(file.path(rdata_dir, "Genetic_data/IE_MH_Pv3Rs_results_firstevent_ttoepriors.RData"))
+}
+
+table(sapply(IE_AM_Pv3Rs_results_firstevent_ttoepriors, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# AM: 60 run, 7 skipped (cumulative nMOI > 9)
+table(sapply(IE_MH_Pv3Rs_results_firstevent_ttoepriors, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# MH: 2 run, 0 skipped
+
+# Both sites together
+IE_Pv3Rs_results_firstevent_ttoepriors_sitePAFs <- c(
+  IE_AM_Pv3Rs_results_firstevent_ttoepriors,
+  IE_MH_Pv3Rs_results_firstevent_ttoepriors
+)
+
+IE_Pv3Rs_probs_firstevent_ttoepriors_sitePAFs <- extract_all_marginals(IE_Pv3Rs_results_firstevent_ttoepriors_sitePAFs) %>%
+  filter(!is.na(prob), state %in% c("L", "I")) %>%
+  select(-note) %>%
+  pivot_wider(names_from = state, values_from = prob) %>%
+  rename(
+    Episode_Identifier = episode,
+    Pv3Rs_ttoe_prob_L_sitePAFs = L,
+    Pv3Rs_ttoe_prob_I_sitePAFs = I
+  ) %>%
+  left_join(sample_vars(IE_day0_rec1), by = c("patientid", "Episode_Identifier")) %>%
+  arrange(patientid, dayofobs)
+
+
+# Add the patients without a combined model probability and the Censored variable
+IE_Pv3Rs_probs_firstevent_ttoepriors_sitePAFs_allpts <- bind_rows(
+  IE_Pv3Rs_probs_firstevent_ttoepriors_sitePAFs,
+  IE_no_rec1_pts,
+  IE_rec1_pts_not_run,
+  IE_rec1_pts_noPv3Rs
+) %>%
+  left_join(
+    Mod0_ThetaEstimates_IE_firstevent %>%
+      select(patientid, Censored) %>%
+      distinct(patientid, .keep_all = TRUE),
+    by = "patientid"
+  )
+
+```
+
+# Combine the TTE, Pv3Rs-only, and combined model probabilities
+
+```{r}
+
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods_allpts <- IE_Pv3Rs_probs_firstevent_sitePAFs_allpts %>%
+  left_join(
+    Mod0_ThetaEstimates_IE_firstevent %>%
+      select(patientid, Episode_Identifier, ReInfection_mean_theta, Relapse_mean_theta, Relapse_025_theta, Relapse_975_theta),
+    by = c("patientid", "Episode_Identifier")
+  ) %>%
+  left_join(
+    IE_Pv3Rs_probs_firstevent_ttoepriors_sitePAFs %>%
+      select(patientid, Episode_Identifier, Pv3Rs_ttoe_prob_L_sitePAFs, Pv3Rs_ttoe_prob_I_sitePAFs),
+    by = c("patientid", "Episode_Identifier")
+  ) %>%
+  relocate(Relapse_mean_theta, ReInfection_mean_theta, .before = Pv3Rs_only_prob_L_sitePAFs) %>%
+  relocate(Pv3Rs_ttoe_prob_L_sitePAFs, Pv3Rs_ttoe_prob_I_sitePAFs, .after = Pv3Rs_only_prob_I_sitePAFs)
+
+save_output("IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods_allpts", file.path(rdata_dir, "Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods_allpts.RData"))
+
+# First recurrences only
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods_allpts %>%
+  filter(Censored == 0)
+
+
+### Results: first recurrences with genetic-only P(failure) >= 0.5 that also have P(failure) >= 0.95
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_Pv3Rs_only_ge05 = sum(Pv3Rs_only_prob_L_sitePAFs >= 0.5, na.rm = TRUE),
+    n_Pv3Rs_only_ge95 = sum(Pv3Rs_only_prob_L_sitePAFs >= 0.95, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Relatedness between enrolment and first recurrent infections (Dcifer)
+
+```{r}
+
+### %IBD for the n=69 day0-rec1 pairs (n=7 pairs more than analysed under Pv3Rs), using site-specific PAFs
+
+day0_rec1_IBD <- function(day0_rec1, afreq) {
+
+  dsmp <- day0_rec1 %>%
+    select(
+      sampleID = Episode_Identifier,
+      locus    = locus_new,
+      allele   = allele_new
+    ) %>%
+    formatDat(svar = "sampleID", lvar = "locus", avar = "allele")
+
+  coi <- getCOI(dsmp, lrank = 1)
+
+  # Match the day0-rec1 alleles to the precomputed PAFs
+  matched_afreq <- matchAfreq(dsmp, afreq)
+
+  tic()
+  ibd_all <- ibdDat(matched_afreq$dsmp, coi, matched_afreq$afreq,
+                    pval = TRUE, confint = TRUE,
+                    rnull = 0, alpha = 0.05, nr = 1000)
+  toc()
+
+  # Keep only within-patient day0-rec1 comparisons
+  sample_map <- day0_rec1 %>%
+    distinct(Episode_Identifier, patientid, episode) %>%
+    rename(sampleID = Episode_Identifier)
+
+  tidy_ibdDat(ibd_all) %>%
+    left_join(sample_map, by = c("sample_1" = "sampleID")) %>%
+    rename(patient_1 = patientid, episode_1 = episode) %>%
+    left_join(sample_map, by = c("sample_2" = "sampleID")) %>%
+    rename(patient_2 = patientid, episode_2 = episode) %>%
+    filter(patient_1 == patient_2) %>%
+    filter(
+      (episode_1 == 1 & episode_2 == 2) |
+      (episode_1 == 2 & episode_2 == 1)
+    ) %>%
+    rename(
+      patientid    = patient_1,
+      IBD_estimate = estimate
+    ) %>%
+    select(-episode_1, -episode_2, -patient_2)
+}
+
+IE_AM_day0_rec1_IBD <- day0_rec1_IBD(IE_AM_day0_rec1, afreq_AM)
+IE_MH_day0_rec1_IBD <- day0_rec1_IBD(IE_MH_day0_rec1, afreq_MH)
+
+IE_day0_rec1_IBD_sitePAFs <- bind_rows(
+  IE_AM_day0_rec1_IBD,
+  IE_MH_day0_rec1_IBD
+)
+
+
+### Add the probabilities and patient-level variables
+IE_day0_rec1_IBD_sitePAFs <- IE_day0_rec1_IBD_sitePAFs %>%
+  left_join(
+    IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+      select(
+        patientid,
+        Relapse_mean_theta, ReInfection_mean_theta,
+        Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_only_prob_I_sitePAFs,
+        Pv3Rs_ttoe_prob_L_sitePAFs, Pv3Rs_ttoe_prob_I_sitePAFs,
+        dayofobs, nloci, pvmicl,
+        sitecat, rxarm_exp, PQ,
+        sample_naive_MOI, pt_nMOI_sum
+      ),
+    by = "patientid"
+  )
+
+# Fill in the TTE variables for the patients not run through Pv3Rs
+mod0_fill <- Mod0_ThetaEstimates_IE_firstevent %>%
+  filter(patientid %in% ids_not_run) %>%
+  transmute(
+    patientid,
+    rxarm_exp,
+    PQ,
+    dayofobs = Time_since_enrolment,
+    ReInfection_mean_theta,
+    Relapse_mean_theta
+  )
+
+IE_day0_rec1_IBD_sitePAFs <- IE_day0_rec1_IBD_sitePAFs %>%
+  left_join(mod0_fill, by = "patientid", suffix = c("", "_mod0")) %>%
+  mutate(
+    rxarm_exp = if_else(patientid %in% ids_not_run, rxarm_exp_mod0, rxarm_exp),
+    PQ = if_else(patientid %in% ids_not_run, PQ_mod0, PQ),
+    dayofobs = if_else(patientid %in% ids_not_run, dayofobs_mod0, dayofobs),
+    ReInfection_mean_theta = if_else(patientid %in% ids_not_run, ReInfection_mean_theta_mod0, ReInfection_mean_theta),
+    Relapse_mean_theta = if_else(patientid %in% ids_not_run, Relapse_mean_theta_mod0, Relapse_mean_theta)
+  ) %>%
+  select(-ends_with("_mod0"))
+
+# Fill in sitecat for the patients not run through Pv3Rs (sitecat 13 = Arba Minch, patient IDs ET001...; 80 = Metahara, ET002...)
+IE_day0_rec1_IBD_sitePAFs <- IE_day0_rec1_IBD_sitePAFs %>%
+  mutate(
+    sitecat = case_when(
+      is.na(sitecat) & grepl("ET001", patientid) ~ 13,
+      is.na(sitecat) & grepl("ET002", patientid) ~ 80,
+      TRUE ~ as.numeric(sitecat)
+    )
+  )
+
+nrow(IE_day0_rec1_IBD_sitePAFs) # 69
+
+save_output("IE_day0_rec1_IBD_sitePAFs", file.path(rdata_dir, "Genetic_data/IE_day0_rec1_IBD_sitePAFs.RData"))
+
+
+### Results/Methods: combined model P(failure) < 0.5 but %IBD >= 95th percentile of the background distribution
+### (possible genetic model misspecification; IMPROV contributes 7 of the 9 cases)
+### N.B. the Arba Minch threshold is used for both sites because only 2 analysable day0-rec1 pairs are from Metahara, both with P(failure) ~1 and %IBD ~100%
+IE_day0_rec1_IBD_sitePAFs %>%
+  filter(!is.na(Pv3Rs_ttoe_prob_L_sitePAFs), !is.na(IBD_estimate)) %>%
+  group_by(PQ) %>%
+  summarise(
+    n = n(),
+    n_pfail_ge05_ibd_ge_q95 = sum(Pv3Rs_ttoe_prob_L_sitePAFs >= 0.5 & IBD_estimate >= q95_AM),
+    n_pfail_ge05_ibd_lt_q95 = sum(Pv3Rs_ttoe_prob_L_sitePAFs >= 0.5 & IBD_estimate < q95_AM),
+    n_pfail_lt05_ibd_ge_q95 = sum(Pv3Rs_ttoe_prob_L_sitePAFs < 0.5 & IBD_estimate >= q95_AM),
+    n_pfail_lt05_ibd_lt_q95 = sum(Pv3Rs_ttoe_prob_L_sitePAFs < 0.5 & IBD_estimate < q95_AM),
+    .groups = "drop"
+  ) %>%
+  as.data.frame()
+
+```
+
+# Patient-level data for the weighted survival analyses
+
+```{r}
+
+### One row per patient: time to first symptomatic P. vivax recurrence or censoring, Censored, and the final P(failure):
+###   - combined model P(failure) if the pair was analysed under Pv3Rs
+###   - otherwise the TTE model P(failure)
+###   - NA if censored (no first recurrence)
+### Loaded by Treatment_Efficacy_Analysis/CIR_Analysis_OPRA_IE_firstevent_bootstrap*.Rmd
+
+IE_sitePAFs_KM_analysis <- IE_Pv3Rs_probs_firstevent_ttoepriors_sitePAFs_allpts %>%
+  select(-Pv3Rs_only_prob_L_sitePAFs, -Pv3Rs_only_prob_I_sitePAFs) %>%
+  left_join(
+    Mod0_ThetaEstimates_IE_firstevent %>%
+      select(patientid, ReInfection_mean_theta, Relapse_mean_theta),
+    by = "patientid"
+  )
+stopifnot(!any(is.na(IE_sitePAFs_KM_analysis$ReInfection_mean_theta)))
+
+# Fill in episode, time and Episode_Identifier for the patients not run through Pv3Rs
+IE_sitePAFs_KM_analysis <- IE_sitePAFs_KM_analysis %>%
+  left_join(
+    Mod0_ThetaEstimates_IE_firstevent %>%
+      select(patientid,
+             episode_ref = episode,
+             dayofobs_ref = Time_since_enrolment,
+             Episode_Identifier_ref = Episode_Identifier),
+    by = "patientid"
+  ) %>%
+  mutate(
+    episode = coalesce(episode, episode_ref),
+    dayofobs = coalesce(dayofobs, dayofobs_ref),
+    Episode_Identifier = coalesce(Episode_Identifier, Episode_Identifier_ref)
+  ) %>%
+  select(-ends_with("_ref")) %>%
+  mutate(
+    final_prob_failure = case_when(
+      Censored == 1 ~ as.numeric(NA),
+      Censored == 0 & !is.na(Pv3Rs_ttoe_prob_L_sitePAFs) ~ Pv3Rs_ttoe_prob_L_sitePAFs,
+      Censored == 0 &  is.na(Pv3Rs_ttoe_prob_L_sitePAFs) ~ Relapse_mean_theta,
+      TRUE ~ as.numeric(NA)
+    ),
+    PQ = factor(PQ, levels = c(0, 1), labels = c("No primaquine", "Primaquine")),
+    event = if_else(Censored == 0, 1, 0)
+  )
+
+IE_sitePAFs_KM_analysis_for_pooling <- IE_sitePAFs_KM_analysis %>%
+  mutate(
+    study = "IE",
+    PQ = recode(PQ, "Primaquine" = "High-dose primaquine")
+  ) %>%
+  select(study, everything())
+
+save_output("IE_sitePAFs_KM_analysis_for_pooling", file.path(rdata_dir, "CIR_analysis/IE_sitePAFs_KM_analysis_for_pooling.RData"))
+
+```
+
+# Final probability dataset
+
+```{r}
+
+### Fill in the TTE variables for the patients not run through Pv3Rs and add the %IBD estimates
+### Loaded by the Figures/, Descriptive analyses/ and sensitivity analysis files
+
+fill_missing_by_patientid <- function(main_df, mod0_df) {
+  mod0_small <- mod0_df %>%
+    distinct(patientid, .keep_all = TRUE) %>%
+    transmute(
+      patientid,
+      Relapse_mean_theta,
+      ReInfection_mean_theta,
+      dayofobs = Time_to_event,
+      Relapse_025_theta,
+      Relapse_975_theta
+    )
+
+  main_df %>%
+    left_join(mod0_small, by = "patientid", suffix = c("", "_mod0")) %>%
+    mutate(
+      Relapse_mean_theta      = coalesce(Relapse_mean_theta, Relapse_mean_theta_mod0),
+      ReInfection_mean_theta  = coalesce(ReInfection_mean_theta, ReInfection_mean_theta_mod0),
+      dayofobs                = coalesce(dayofobs, dayofobs_mod0),
+      Relapse_025_theta       = coalesce(Relapse_025_theta, Relapse_025_theta_mod0),
+      Relapse_975_theta       = coalesce(Relapse_975_theta, Relapse_975_theta_mod0)
+    ) %>%
+    select(-ends_with("_mod0"))
+}
+
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  fill_missing_by_patientid(Mod0_ThetaEstimates_IE_firstevent) %>%
+  left_join(
+    IE_day0_rec1_IBD_sitePAFs %>%
+      select(patientid, IBD_estimate, CI_lower, CI_upper),
+    by = "patientid"
+  )
+
+save_output("IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods", file.path(rdata_dir, "Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods.RData"))
+
+```
+
+# Timing of first treatment failures
+
+```{r}
+
+### Final P(failure): combined model P(failure), or TTE P(failure) if unavailable
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  mutate(final_prob_failure = coalesce(Pv3Rs_ttoe_prob_L_sitePAFs, Relapse_mean_theta))
+
+# Number of first recurrences with final P(failure) >= 0.5, and when they occurred
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_first_recs = n(),
+    n_pfail_ge05 = sum(final_prob_failure >= 0.5, na.rm = TRUE),
+    n_pfail_ge05_before120 = sum(final_prob_failure >= 0.5 & dayofobs < 120, na.rm = TRUE),
+    n_pfail_ge05_120plus = sum(final_prob_failure >= 0.5 & dayofobs >= 120, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Results: share of the total failure probability assigned to first recurrences by day 120
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    total_failure_mass = sum(final_prob_failure, na.rm = TRUE),
+    failure_mass_before120 = sum(final_prob_failure[dayofobs < 120], na.rm = TRUE),
+    percentage_failure_mass_before120 = 100 * failure_mass_before120 / total_failure_mass,
+    .groups = "drop"
+  )
+# no PQ: 89%; high-dose PQ: 87%
+
+```
+
+# Pv3Rs false-failure analysis
+
+```{r}
+
+### How much does the mean P(failure) across pairs of enrolment infections from different patients (certain non-failures) exceed the mean minimum (irreducible) P(failure) under Pv3Rs?
+###   - 1000 randomly selected pairs of enrolment infections with a cumulative nMOI <= 9 at each site
+###   - prior on recrudescence = 0, so P(failure) = P(L) = 1 - P(I)
+###   - minimum P(failure) for a pair = 1 - maximum possible P(I) given its nMOIs (maxima_cumnMOI9.RData from Pv3Rs_maxima_cumnMOI9.Rmd)
+###   - the Pv3Rs posterior probabilities were computed on an HPC in 20 chunks of 50 pairs per site using the scripts in
+###     "Genetic_Data_Analysis/IE * - Pv3Rs false failure discovery/R scripts/" (see README.md, HPC section), which take
+###     IE_*_day0_pairs_1000_MOItot9.RData, ys_individual_IE_*_day0.RData and IE_*_fs.RData created below/above as inputs
+### Written using Aimee Taylor's script as a reference.
+
+tot_MOI_lim <- 9
+
+
+### Pv3Rs data input for one enrolment infection
+make_y_episode <- function(infection_id_i, day0_infection_data, loci) {
+  dat <- day0_infection_data %>%
+    filter(.data$infection_id == infection_id_i)
+  setNames(
+    lapply(loci, function(locus_i) {
+      alleles <- dat %>%
+        filter(.data$locus_new == locus_i) %>%
+        pull(.data$allele_new)
+      if (length(alleles) > 0) unique(alleles) else NA
+    }),
+    loci
+  )
+}
+
+
+false_failure_analysis <- function(day0_data, fs, site) {
+
+  ### Naive MOI of each enrolment infection = maximum number of distinct alleles at any locus
+  day0_infection_data <- day0_data %>%
+    mutate(infection_id = paste(patientid, sample_id, sep = "__"))
+
+  day0_infection_nMOI <- day0_infection_data %>%
+    group_by(infection_id, patientid, sample_id, locus_new) %>%
+    summarise(n_alleles = n_distinct(allele_new), .groups = "drop") %>%
+    group_by(infection_id, patientid, sample_id) %>%
+    summarise(nMOI = max(n_alleles), .groups = "drop")
+
+  print(table(day0_infection_nMOI$nMOI))
+
+  nMOI_name <- paste0("IE_", site, "_day0_infection_nMOI")
+  assign(nMOI_name, day0_infection_nMOI)
+  save_output(nMOI_name, file.path(rdata_dir, paste0("Genetic_data/", nMOI_name, "_MOItot9.RData")))
+
+
+  ### All pairs of enrolment infections with cumulative nMOI <= 9, then a random 1000
+  day0_pairs <- combn(seq_len(nrow(day0_infection_nMOI)), 2)
+
+  pair_nMOI <-
+    day0_infection_nMOI$nMOI[day0_pairs[1, ]] +
+    day0_infection_nMOI$nMOI[day0_pairs[2, ]]
+
+  keep_pair <- pair_nMOI <= tot_MOI_lim
+  day0_pairs <- day0_pairs[, keep_pair, drop = FALSE]
+  pair_nMOI <- pair_nMOI[keep_pair]
+  message(ncol(day0_pairs), " qualifying pairs")
+
+  set.seed(20260817)
+  sampled_pair_indices <- sample(seq_len(ncol(day0_pairs)), size = 1000, replace = FALSE)
+
+  day0_pairs <- day0_pairs[, sampled_pair_indices, drop = FALSE]
+  pair_nMOI <- pair_nMOI[sampled_pair_indices]
+  print(table(pair_nMOI))
+
+  pairs_name <- paste0("IE_", site, "_day0_pairs")
+  assign(pairs_name, day0_pairs)
+  save_output(c(pairs_name, "pair_nMOI"), file.path(rdata_dir, paste0("Genetic_data/", pairs_name, "_1000_MOItot9.RData")))
+
+
+  ### Pv3Rs data input for each enrolment infection
+  loci <- sort(unique(day0_infection_data$locus_new))
+  ys_file <- file.path(rdata_dir, paste0("Genetic_data/ys_individual_IE_", site, "_day0.RData"))
+
+  if (Run_probs) {
+    ys_individual <- lapply(
+      day0_infection_nMOI$infection_id,
+      function(infection_id) {
+        list(make_y_episode(infection_id, day0_infection_data, loci))
+      }
+    )
+    save_output(c("ys_individual", "loci"), ys_file)
+  } else {
+    load(ys_file)
+  }
+
+  # Check the nMOI calculation agrees with Pv3Rs::determine_MOIs()
+  stopifnot(all(
+    day0_infection_nMOI$nMOI == sapply(ys_individual, function(y) Pv3Rs::determine_MOIs(y)[1])
+  ))
+
+
+  ### Pv3Rs posterior probabilities for the 1000 pairs (uniform L/I priors), in 20 chunks of 50
+  pair_names <- paste0(
+    day0_infection_nMOI$infection_id[day0_pairs[1, ]],
+    "_vs_",
+    day0_infection_nMOI$infection_id[day0_pairs[2, ]]
+  )
+
+  chunk_dir <- file.path(rdata_dir, paste0("Genetic_data/IE_", site, "_probs_chunks_noC_MOItot9_random1000_seed20260817"))
+  chunk_size <- 50
+  n_pairs <- ncol(day0_pairs)
+
+  probs <- matrix(
+    NA_real_,
+    nrow = n_pairs,
+    ncol = 3,
+    dimnames = list(pair_names, c("C", "L", "I"))
+  )
+
+  # Run_probs = TRUE: compute any chunks not already saved in chunk_dir (very slow - >72hrs per site; run on an HPC)
+  # Run_probs = FALSE: combine the 20 saved chunks
+  if (Run_probs && SAVE_OUTPUTS) dir.create(chunk_dir, recursive = TRUE, showWarnings = FALSE)
+  if (!Run_probs) {
+    stopifnot(length(list.files(chunk_dir, pattern = "^probs_[0-9]+_[0-9]+\\.RData$")) == 20)
+  }
+
+  for (start in seq(1, n_pairs, by = chunk_size)) {
+
+    end <- min(start + chunk_size - 1, n_pairs)
+    chunk_file <- file.path(chunk_dir, sprintf("probs_%05d_%05d.RData", start, end))
+
+    if (file.exists(chunk_file)) {
+      load(chunk_file) # loads probs_chunk
+    } else {
+      message("Running pairs ", start, "-", end, " of ", n_pairs)
+      probs_chunk <- t(sapply(seq.int(start, end), function(i) {
+        y <- list(
+          ys_individual[[day0_pairs[1, i]]][[1]],
+          ys_individual[[day0_pairs[2, i]]][[1]]
+        )
+        names(y) <- c("1", "2")
+        suppressMessages(
+          Pv3Rs::compute_posterior(y, fs = fs, prior = prior_no_C)$marg[1, ]
+        )
+      }))
+      save_output("probs_chunk", chunk_file)
+    }
+
+    stopifnot(nrow(probs_chunk) == end - start + 1, ncol(probs_chunk) == 3)
+    probs[start:end, ] <- probs_chunk
+  }
+
+  stopifnot(all(!is.na(probs[, "I"])))
+
+  probs_name <- paste0("IE_", site, "_probs")
+  assign(probs_name, probs)
+  save_output(probs_name, file.path(rdata_dir, paste0("Genetic_data/probs_IE_", site, "_day0_random1000_noC_MOItot9_seed20260817.RData")))
+
+
+  ### Minimum (irreducible) P(failure) for each pair given its nMOIs
+  min_probs_name <- paste0("IE_", site, "_min_probs")
+  min_probs_file <- file.path(rdata_dir, paste0("Genetic_data/min_probs_IE_", site, "_day0_random1000_noC_MOItot9_seed20260817.RData"))
+
+  if (Run_min_prob) {
+    load(file.path(rdata_dir, "Genetic_data/maxima_cumnMOI9.RData"))
+
+    MOI_key <- paste0(
+      day0_infection_nMOI$nMOI[day0_pairs[1, ]],
+      day0_infection_nMOI$nMOI[day0_pairs[2, ]]
+    )
+    stopifnot(all(MOI_key %in% colnames(maxima)))
+
+    assign(min_probs_name, 1 - maxima["I_with", MOI_key])
+    save_output(min_probs_name, min_probs_file)
+  } else {
+    load(min_probs_file)
+  }
+  min_probs <- get(min_probs_name)
+
+  stopifnot(length(min_probs) == n_pairs, all(!is.na(min_probs)))
+
+
+  ### Results of the Pv3Rs false-failure analysis for this site
+  actual_failure_prob <- 1 - probs[, "I"]
+
+  mean_actual_failure <- mean(actual_failure_prob)  # mean false failure probability
+  mean_min_failure    <- mean(min_probs)            # mean irreducible false failure probability
+  mean_excess_failure <- mean_actual_failure - mean_min_failure
+
+  cat("Site:", site, "\n")
+  cat("Number of pairs of enrolment infections:", n_pairs, "\n")
+  cat("Mean irreducible false failure probability:", round(100 * mean_min_failure, 1), "%\n")
+  cat("Mean false failure probability:", round(100 * mean_actual_failure, 1), "%\n")
+  cat("Excess mean false failure probability:", round(100 * mean_excess_failure, 1), "percentage points\n\n")
+
+  failure_comparison_results <- data.frame(
+    pair = pair_names,
+    cumulative_nMOI = pair_nMOI,
+    actual_P_failure = actual_failure_prob,
+    theoretical_min_P_failure = min_probs,
+    excess_P_failure = actual_failure_prob - min_probs
+  )
+  names(failure_comparison_results)[3:5] <- paste0("IE_", site, "_", names(failure_comparison_results)[3:5])
+
+  result_names <- paste0("IE_", site, "_", c("failure_comparison_results", "mean_actual_failure", "mean_min_failure", "mean_excess_failure"))
+  assign(result_names[1], failure_comparison_results)
+  assign(result_names[2], mean_actual_failure)
+  assign(result_names[3], mean_min_failure)
+  assign(result_names[4], mean_excess_failure)
+  save_output(result_names, file.path(rdata_dir, paste0("Genetic_data/failure_comparison_results_IE_", site, "_day0_MOItot9_random1000.RData")))
+
+  invisible(mget(result_names))
+}
+
+prior_no_C <- matrix(
+  c(0, 0.5, 0.5),
+  nrow = 1,
+  ncol = 3,
+  dimnames = list(NULL, c("C", "L", "I"))
+)
+
+IE_AM_false_failure <- false_failure_analysis(IE_AM_day0, IE_AM_fs, "AM") # 7.4%, 7.7%, 0.3
+IE_MH_false_failure <- false_failure_analysis(IE_MH_day0, IE_MH_fs, "MH") # 4.7%, 5.7%, 1.1
+
+```

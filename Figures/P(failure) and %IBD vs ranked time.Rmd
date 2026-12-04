@@ -1,0 +1,548 @@
+---
+title: "P(failure) and %IBD vs ranked time"
+author: "Emily Groves"
+date: "2026-08-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Because Figure files need a name without "%"
+knitr::opts_chunk$set(fig.path = "Pfailure_and_pctIBD_vs_ranked_time_files/figure-html/")
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+load("../RData/Genetic_data/OPRA_day0_rec1_IBD.RData")
+load("../RData/Genetic_data/IE_day0_rec1_IBD_sitePAFs.RData")
+
+```
+
+# OPRA
+
+```{r}
+
+# Plot %IBD per first rec (without its 95%CI) alongside the Pv3Rs-only P(failure) and the combined models P(failure)
+# This time, rank first recs by their time rather than plotting the actual dayofobs
+
+plot_rank_OPRA_day0_rec1_IBD <- OPRA_day0_rec1_IBD %>%
+  mutate(
+    PQ = factor(PQ, levels = c(0, 1), labels = c("No primaquine", "Low-dose primaquine")),
+    dayofobs = as.numeric(dayofobs)
+  ) %>%
+  group_by(PQ) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    firstrec_rank = row_number(),
+    y_min = pmin(Pv3Rs_only_prob_L, Pv3Rs_ttoe_prob_L, IBD_estimate, na.rm = TRUE),
+    y_max = pmax(Pv3Rs_only_prob_L, Pv3Rs_ttoe_prob_L, IBD_estimate, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# Create alternating 30-day background bands within each PQ group
+shade_df <- plot_rank_OPRA_day0_rec1_IBD %>%
+  group_by(PQ) %>%
+  summarise(
+    max_day = max(dayofobs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(window_start = list(seq(0, max_day, by = 30))) %>%
+  tidyr::unnest(window_start) %>%
+  ungroup() %>%
+  mutate(
+    window_end = window_start + 30,
+    shade = (window_start / 30) %% 2 == 0
+  ) %>%
+  filter(shade) %>%
+  select(PQ, window_start, window_end) %>%
+  rowwise() %>%
+  mutate(
+    xmin = min(
+      plot_rank_OPRA_day0_rec1_IBD$firstrec_rank[
+        plot_rank_OPRA_day0_rec1_IBD$PQ == PQ &
+          plot_rank_OPRA_day0_rec1_IBD$dayofobs >= window_start &
+          plot_rank_OPRA_day0_rec1_IBD$dayofobs < window_end
+      ],
+      na.rm = TRUE
+    ),
+    xmax = max(
+      plot_rank_OPRA_day0_rec1_IBD$firstrec_rank[
+        plot_rank_OPRA_day0_rec1_IBD$PQ == PQ &
+          plot_rank_OPRA_day0_rec1_IBD$dayofobs >= window_start &
+          plot_rank_OPRA_day0_rec1_IBD$dayofobs < window_end
+      ],
+      na.rm = TRUE
+    )
+  ) %>%
+  ungroup() %>%
+  filter(is.finite(xmin) & is.finite(xmax))
+
+OPRA_plot_firstevent_pfailure_IBD_ranked <- ggplot(plot_rank_OPRA_day0_rec1_IBD, aes(x = firstrec_rank)) +
+  geom_rect(
+    data = shade_df,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "grey90",
+    alpha = 0.3
+  ) +
+  geom_segment(
+    aes(xend = firstrec_rank, y = y_min, yend = y_max),
+    colour = "grey70",
+    alpha = 0.4,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(y = IBD_estimate, colour = "%IBD", shape = "%IBD"),
+    size = 2,
+    alpha = 0.5
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_ttoe_prob_L, colour = "P(failure): Combined models", shape = "P(failure): Combined models"),
+    size = 1.5,
+    stroke = 1.1,
+    alpha = 0.5
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_only_prob_L, colour = "P(failure): Genetic model only", shape = "P(failure): Genetic model only"),
+    size = 2,
+    alpha = 0.5
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = "#4DAF4A",
+      "P(failure): Genetic model only" = "#377EB8",
+      "%IBD" = "#984EA3"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = 4,
+      "P(failure): Genetic model only" = 16,
+      "%IBD" = 16
+    )
+  ) +
+  facet_grid(. ~ PQ, scales = "free_x", space = "free_x") +
+  scale_x_continuous(
+    name = "First recurrences ranked by time since enrolment",
+    breaks = function(x) pretty(x, n = 6)
+  ) +
+  scale_y_continuous(
+    name = "Probability of treatment failure",
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    sec.axis = dup_axis(
+      name = "Estimated %IBD",
+      labels = scales::label_percent(accuracy = 1, suffix = "")
+    )
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    text = element_text(size = 14),
+    strip.background = element_rect(fill = "white"),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y.left = element_text(colour = "black", size = 14),
+    axis.title.y.right = element_text(colour = "black", size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(0.5, "cm"),
+    legend.spacing.y = unit(0.15, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  )
+
+OPRA_plot_firstevent_pfailure_IBD_ranked
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_Pfailure_IBD_ranked_by_time.png", plot = OPRA_plot_firstevent_pfailure_IBD_ranked, width = 16, height = 10, dpi = 300, bg = "white")
+
+```
+
+# OPRA - with 95%CI for IBD estimates in pale purple
+
+```{r}
+
+# Same ranked plot, now with a 95% CI ribbon around %IBD
+# Uses a new plot object so nothing existing is overwritten
+
+OPRA_plot_firstevent_pfailure_IBD_ranked_ci <- ggplot(plot_rank_OPRA_day0_rec1_IBD, aes(x = firstrec_rank)) +
+  geom_rect(
+    data = shade_df,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "grey90",
+    alpha = 0.3
+  ) +
+  geom_segment(
+    aes(xend = firstrec_rank, y = y_min, yend = y_max),
+    colour = "grey70",
+    alpha = 0.4,
+    linewidth = 0.5
+  ) +
+  geom_linerange(
+    aes(
+      ymin = CI_lower,
+      ymax = CI_upper
+    ),
+    colour = "#984EA3",
+    alpha = 0.25,
+    linewidth = 0.8,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = IBD_estimate, colour = "%IBD", shape = "%IBD"),
+    size = 2,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_ttoe_prob_L, colour = "P(failure): Combined models", shape = "P(failure): Combined models"),
+    size = 1.5,
+    stroke = 1.1,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_only_prob_L, colour = "P(failure): Genetic model only", shape = "P(failure): Genetic model only"),
+    size = 2,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = "#4DAF4A",
+      "P(failure): Genetic model only" = "#377EB8",
+      "%IBD" = "#984EA3"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = 4,
+      "P(failure): Genetic model only" = 16,
+      "%IBD" = 16
+    )
+  ) +
+  facet_grid(. ~ PQ, scales = "free_x", space = "free_x") +
+  scale_x_continuous(
+    name = "First recurrences ranked by time since enrolment",
+    breaks = function(x) pretty(x, n = 6)
+  ) +
+  scale_y_continuous(
+    name = "Probability of treatment failure",
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    sec.axis = dup_axis(
+      name = "Estimated %IBD",
+      labels = scales::label_percent(accuracy = 1, suffix = "")
+    )
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    text = element_text(size = 14),
+    strip.background = element_rect(fill = "white"),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y.left = element_text(colour = "black", size = 14),
+    axis.title.y.right = element_text(colour = "black", size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(0.5, "cm"),
+    legend.spacing.y = unit(0.15, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  )
+
+OPRA_plot_firstevent_pfailure_IBD_ranked_ci
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_Pfailure_IBD_CI_ranked_by_time.png", plot = OPRA_plot_firstevent_pfailure_IBD_ranked_ci, width = 16, height = 10, dpi = 300, bg = "white")
+
+```
+
+# IE
+
+```{r}
+
+# Plot %IBD per first rec (without its 95%CI) alongside the Pv3Rs-only P(failure) and the combined models P(failure)
+# This time, rank first recs by their time rather than plotting the actual dayofobs
+
+plot_rank_IE_day0_rec1_IBD <- IE_day0_rec1_IBD_sitePAFs %>%
+  mutate(
+    PQ = factor(PQ, levels = c(0, 1), labels = c("No primaquine", "High-dose primaquine")),
+    dayofobs = as.numeric(dayofobs)
+  ) %>%
+  group_by(PQ) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    firstrec_rank = row_number(),
+    y_min = pmin(Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_ttoe_prob_L_sitePAFs, IBD_estimate, na.rm = TRUE),
+    y_max = pmax(Pv3Rs_only_prob_L_sitePAFs, Pv3Rs_ttoe_prob_L_sitePAFs, IBD_estimate, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# Create alternating 30-day background bands within each PQ group
+IE_shade_df <- plot_rank_IE_day0_rec1_IBD %>%
+  group_by(PQ) %>%
+  summarise(
+    max_day = max(dayofobs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(window_start = list(seq(0, max_day, by = 30))) %>%
+  tidyr::unnest(window_start) %>%
+  ungroup() %>%
+  mutate(
+    window_end = window_start + 30,
+    shade = (window_start / 30) %% 2 == 0
+  ) %>%
+  filter(shade) %>%
+  select(PQ, window_start, window_end) %>%
+  rowwise() %>%
+  mutate(
+    xmin = min(
+      plot_rank_IE_day0_rec1_IBD$firstrec_rank[
+        plot_rank_IE_day0_rec1_IBD$PQ == PQ &
+          plot_rank_IE_day0_rec1_IBD$dayofobs >= window_start &
+          plot_rank_IE_day0_rec1_IBD$dayofobs < window_end
+      ],
+      na.rm = TRUE
+    ),
+    xmax = max(
+      plot_rank_IE_day0_rec1_IBD$firstrec_rank[
+        plot_rank_IE_day0_rec1_IBD$PQ == PQ &
+          plot_rank_IE_day0_rec1_IBD$dayofobs >= window_start &
+          plot_rank_IE_day0_rec1_IBD$dayofobs < window_end
+      ],
+      na.rm = TRUE
+    )
+  ) %>%
+  ungroup() %>%
+  filter(is.finite(xmin) & is.finite(xmax))
+
+IE_plot_firstevent_pfailure_IBD_ranked <- ggplot(plot_rank_IE_day0_rec1_IBD, aes(x = firstrec_rank)) +
+  geom_rect(
+    data = IE_shade_df,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "grey90",
+    alpha = 0.3
+  ) +
+  geom_segment(
+    aes(xend = firstrec_rank, y = y_min, yend = y_max),
+    colour = "grey70",
+    alpha = 0.4,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(y = IBD_estimate, colour = "%IBD", shape = "%IBD"),
+    size = 2,
+    alpha = 0.5
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_ttoe_prob_L_sitePAFs, colour = "P(failure): Combined models", shape = "P(failure): Combined models"),
+    size = 1.5,
+    stroke = 1.1,
+    alpha = 0.5
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_only_prob_L_sitePAFs, colour = "P(failure): Genetic model only", shape = "P(failure): Genetic model only"),
+    size = 2,
+    alpha = 0.5
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = "#4DAF4A",
+      "P(failure): Genetic model only" = "#377EB8",
+      "%IBD" = "#984EA3"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = 4,
+      "P(failure): Genetic model only" = 16,
+      "%IBD" = 16
+    )
+  ) +
+  facet_grid(. ~ PQ, scales = "free_x", space = "free_x") +
+  scale_x_continuous(
+    name = "First recurrences ranked by time since enrolment",
+    breaks = function(x) pretty(x, n = 6)
+  ) +
+  scale_y_continuous(
+    name = "Probability of treatment failure",
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    sec.axis = dup_axis(
+      name = "Estimated %IBD",
+      labels = scales::label_percent(accuracy = 1, suffix = "")
+    )
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    text = element_text(size = 14),
+    strip.background = element_rect(fill = "white"),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y.left = element_text(colour = "black", size = 14),
+    axis.title.y.right = element_text(colour = "black", size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(0.5, "cm"),
+    legend.spacing.y = unit(0.15, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  )
+
+IE_plot_firstevent_pfailure_IBD_ranked
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/IE_Pfailure_IBD_ranked_by_time.png", plot = IE_plot_firstevent_pfailure_IBD_ranked, width = 16, height = 10, dpi = 300, bg = "white")
+
+```
+
+# IE - with 95%CI for IBD estimates in pale purple
+
+```{r}
+
+# Same ranked plot, now with a 95% CI ribbon around %IBD
+# Uses a new plot object so nothing existing is overwritten
+
+IE_plot_firstevent_pfailure_IBD_ranked_ci <- ggplot(plot_rank_IE_day0_rec1_IBD, aes(x = firstrec_rank)) +
+  geom_rect(
+    data = IE_shade_df,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE,
+    fill = "grey90",
+    alpha = 0.3
+  ) +
+  geom_segment(
+    aes(xend = firstrec_rank, y = y_min, yend = y_max),
+    colour = "grey70",
+    alpha = 0.4,
+    linewidth = 0.5
+  ) +
+  geom_linerange(
+    aes(
+      ymin = CI_lower,
+      ymax = CI_upper
+    ),
+    colour = "#984EA3",
+    alpha = 0.25,
+    linewidth = 0.8,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = IBD_estimate, colour = "%IBD", shape = "%IBD"),
+    size = 2,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_ttoe_prob_L_sitePAFs, colour = "P(failure): Combined models", shape = "P(failure): Combined models"),
+    size = 1.5,
+    stroke = 1.1,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  geom_point(
+    aes(y = Pv3Rs_only_prob_L_sitePAFs, colour = "P(failure): Genetic model only", shape = "P(failure): Genetic model only"),
+    size = 2,
+    alpha = 0.5,
+    na.rm = TRUE
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = "#4DAF4A",
+      "P(failure): Genetic model only" = "#377EB8",
+      "%IBD" = "#984EA3"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    values = c(
+      "P(failure): Combined models" = 4,
+      "P(failure): Genetic model only" = 16,
+      "%IBD" = 16
+    )
+  ) +
+  facet_grid(. ~ PQ, scales = "free_x", space = "free_x") +
+  scale_x_continuous(
+    name = "First recurrences ranked by time since enrolment",
+    breaks = function(x) pretty(x, n = 6)
+  ) +
+  scale_y_continuous(
+    name = "Probability of treatment failure",
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    sec.axis = dup_axis(
+      name = "Estimated %IBD",
+      labels = scales::label_percent(accuracy = 1, suffix = "")
+    )
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    text = element_text(size = 14),
+    strip.background = element_rect(fill = "white"),
+    strip.text = element_text(face = "bold", size = 14),
+    axis.title.y.left = element_text(colour = "black", size = 14),
+    axis.title.y.right = element_text(colour = "black", size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "right",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    legend.key.size = unit(0.5, "cm"),
+    legend.spacing.y = unit(0.15, "cm"),
+    legend.margin = margin(0, 0, 0, 0),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  )
+
+IE_plot_firstevent_pfailure_IBD_ranked_ci
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/IE_Pfailure_IBD_CI_ranked_by_time.png", plot = IE_plot_firstevent_pfailure_IBD_ranked_ci, width = 16, height = 10, dpi = 300, bg = "white")
+
+```
+

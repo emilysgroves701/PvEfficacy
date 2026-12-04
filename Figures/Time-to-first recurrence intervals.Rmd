@@ -1,0 +1,211 @@
+---
+title: "Time-to-first rec intervals"
+author: "Emily Groves"
+date: "2026-08-05"
+output: html_document
+---
+
+# Create a panelled figure of time-to-first recurrence time intervals 
+#   - panel by study (OPRA on left, IE, on right)
+#   - group by allocated treatment arm
+#   - rank time to first rec intervals in order of length
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+
+```
+
+# Load the time-to-first recurrence data used for the TTE model for OPRA and IMPROV Ethiopia (IE)
+
+```{r}
+
+# OPRA
+load("../RData/TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData")
+
+# IE
+load("../RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData")
+
+```
+
+# Create the plot
+
+```{r}
+
+#----------------------------
+# 1) Recode raw arm labels
+#----------------------------
+opra_recode <- function(x) {
+  case_when(
+    x == "AL" ~ "AL",
+    str_detect(x, "^AL_PQ3\\.5") ~ "AL+PQ3.5",
+    x == "CQ" ~ "CQ",
+    str_detect(x, "^CQ_PQ3\\.5") ~ "CQ+PQ3.5",
+    TRUE ~ NA_character_
+  )
+}
+
+ie_recode <- function(x) {
+  case_when(
+    x == "CQ" ~ "CQ",
+    str_detect(x, "^CQ_PQ7 7d") ~ "CQ+PQ7 over 7 days",
+    str_detect(x, "^CQ_PQ7 14d") ~ "CQ+PQ7 over 14 days",
+    TRUE ~ NA_character_
+  )
+}
+
+#----------------------------
+# 2) Generic plotting function
+#    facet_col gives top headers + free panel heights
+#----------------------------
+make_interval_plot <- function(df, trial_title, arm_levels, arm_cols, recode_fun, x_max) {
+
+  dat <- df %>%
+    filter(Censored == 0) %>%   # keep only first recurrences
+    mutate(
+      arm = recode_fun(rxarm_exp),
+      arm = factor(arm, levels = arm_levels)
+    ) %>%
+    filter(!is.na(arm)) %>%
+    group_by(arm) %>%
+    arrange(Time_to_event, .by_group = TRUE) %>%
+    mutate(rank_y = row_number()) %>%
+    ungroup()
+
+  n_tbl <- dat %>%
+    count(arm, name = "n")
+
+  n_lookup <- setNames(n_tbl$n, as.character(n_tbl$arm))
+
+  dat <- dat %>%
+    mutate(
+      arm_lab = paste0(as.character(arm), " (n=", n_lookup[as.character(arm)], ")"),
+      arm_lab = factor(arm_lab, levels = paste0(arm_levels, " (n=", n_lookup[arm_levels], ")"))
+    )
+
+  ggplot(dat, aes(x = Time_to_event, y = rank_y)) +
+    geom_segment(
+      aes(x = 0, xend = Time_to_event, yend = rank_y, colour = arm),
+      linewidth = 0.45,
+      lineend = "round"
+    ) +
+    ggforce::facet_col(
+      vars(arm_lab),
+      scales = "free_y",
+      space = "free"
+    ) +
+    scale_colour_manual(values = arm_cols, breaks = arm_levels, guide = "none") +
+    scale_x_continuous(
+      limits = c(0, x_max),
+      breaks = seq(0, x_max, by = 30),
+      expand = expansion(mult = c(0.01, 0.02))
+    ) +
+    scale_y_continuous(
+      breaks = pretty_breaks(n = 5),
+      expand = expansion(mult = c(0.01, 0.03))
+    ) +
+    labs(
+      title = trial_title,
+      x = "Time-to-first recurrence (days)",
+      y = "Number of time-to-first recurrence intervals"
+    ) +
+    theme_bw(base_size = 15) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5, size = 18),
+      strip.background = element_rect(fill = "grey95", colour = "grey45"),
+      strip.text = element_text(face = "bold", size = 15),
+      panel.grid.major = element_line(colour = "grey88", linetype = "dashed"),
+      panel.grid.minor = element_blank(),
+      axis.title = element_text(size = 15),
+      axis.text = element_text(size = 13),
+      axis.title.y = element_text(margin = margin(r = 8)),
+      plot.margin = margin(8, 8, 8, 8)
+    )
+}
+
+#----------------------------
+# 3) Desired arm order + colours
+#----------------------------
+opra_levels <- c("AL", "AL+PQ3.5", "CQ", "CQ+PQ3.5")
+ie_levels   <- c("CQ", "CQ+PQ7 over 7 days", "CQ+PQ7 over 14 days")
+
+opra_cols <- c(
+  "AL" = "#FF8C00",
+  "AL+PQ3.5" = "#1F78B4",
+  "CQ" = "#FF8C00",
+  "CQ+PQ3.5" = "#1F78B4"
+)
+
+ie_cols <- c(
+  "CQ" = "#FF8C00",
+  "CQ+PQ7 over 7 days" = "#2CA25F",
+  "CQ+PQ7 over 14 days" = "#2CA25F"
+)
+
+#----------------------------
+# 4) Common x-axis limit
+#----------------------------
+x_max <- ceiling(max(
+  Mod0_ThetaEstimates_OPRA_firstevent$Time_to_event[Mod0_ThetaEstimates_OPRA_firstevent$Censored == 0],
+  Mod0_ThetaEstimates_IE_firstevent$Time_to_event[Mod0_ThetaEstimates_IE_firstevent$Censored == 0],
+  na.rm = TRUE
+) / 10) * 10
+
+#----------------------------
+# 5) Build the two trial plots
+#----------------------------
+p_opra <- make_interval_plot(
+  df = Mod0_ThetaEstimates_OPRA_firstevent,
+  trial_title = "OPRA",
+  arm_levels = opra_levels,
+  arm_cols = opra_cols,
+  recode_fun = opra_recode,
+  x_max = x_max
+)
+
+p_ie <- make_interval_plot(
+  df = Mod0_ThetaEstimates_IE_firstevent,
+  trial_title = "IMPROV Ethiopia",
+  arm_levels = ie_levels,
+  arm_cols = ie_cols,
+  recode_fun = ie_recode,
+  x_max = x_max
+)
+
+#----------------------------
+# 6) Combine and label A / B
+#----------------------------
+final_plot <- (p_opra | p_ie) +
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag = element_text(face = "bold", size = 18)
+  )
+
+final_plot
+
+# Save plot
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_Time_to_first_rec_by_Rxarm.png", plot = final_plot, width = 15, height = 13, dpi = 300, bg = "white")
+
+
+```
+

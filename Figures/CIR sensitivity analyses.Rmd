@@ -1,0 +1,1163 @@
+---
+title: "CIR sensitivity analyses"
+author: "Emily Groves"
+date: "2026-09-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+# The CIR of any Pv recurrence and the TTE-Pv3Rs CIR of treatment failure
+load("../RData/CIR_analysis/CIR_360_anyrec_TTEPv3Rs_summary.RData")
+
+# The CIR of treatment failure using other methods: TTE-only; Pv3Rs-only with Pv3Rs mean P(failure) per treatment group for first recs missing a Pv3Rs output; TTE-Pv3Rs with TTE-only if TTE-Pv3Rs either missing or possible half-sib misspecification
+load("../RData/CIR_analysis/CIR_360_sens_analyses.RData")
+
+```
+
+### OPRA
+
+# Make a plot of the CIR estimated using different methods
+
+```{r}
+
+#===========================================================
+# OPRA CIR sensitivity-analysis figure
+#===========================================================
+
+#----------------------------
+# 1) Prepare plotting data
+#----------------------------
+
+OPRA_CIR_sens_plot_df <- bind_rows(
+
+  # Any P. vivax recurrence
+  CIR_360_anyrec_TTEPv3Rs_summary %>%
+    filter(Method == "Any_rec") %>%
+    transmute(
+      row_order = 1L,
+      row_label = "Any <i>P. vivax</i> recurrence",
+      NoPQ_CIR   = OPRA_NoPQ_CIR,
+      NoPQ_lower = OPRA_NoPQ_lowerCI,
+      NoPQ_upper = OPRA_NoPQ_upperCI,
+      PQ_CIR     = OPRA_LowPQ_CIR,
+      PQ_lower   = OPRA_LowPQ_lowerCI,
+      PQ_upper   = OPRA_LowPQ_upperCI
+    ),
+
+  # Treatment failure: time-to-recurrence model only
+  CIR_360_sens_analyses %>%
+    filter(Method == "TTE_only") %>%
+    transmute(
+      row_order = 2L,
+      row_label = paste0(
+        "Any <i>P. vivax</i> treatment failure",
+        "<br><i>Time-to-recurrence model only</i>"
+      ),
+      NoPQ_CIR   = OPRA_NoPQ_CIR,
+      NoPQ_lower = OPRA_NoPQ_lowerCI,
+      NoPQ_upper = OPRA_NoPQ_upperCI,
+      PQ_CIR     = OPRA_LowPQ_CIR,
+      PQ_lower   = OPRA_LowPQ_lowerCI,
+      PQ_upper   = OPRA_LowPQ_upperCI
+    ),
+
+  # Treatment failure: genetic model only, with missing outputs using the Pv3Rs mean P(failure)
+  CIR_360_sens_analyses %>%
+    filter(Method == "Pv3Rs_missing_meanPv3Rs") %>%
+    transmute(
+      row_order = 3L,
+      row_label = paste0(
+        "Any <i>P. vivax</i> treatment failure",
+        "<br><i>Genetic model only*</i>"
+      ),
+      NoPQ_CIR   = OPRA_NoPQ_CIR,
+      NoPQ_lower = OPRA_NoPQ_lowerCI,
+      NoPQ_upper = OPRA_NoPQ_upperCI,
+      PQ_CIR     = OPRA_LowPQ_CIR,
+      PQ_lower   = OPRA_LowPQ_lowerCI,
+      PQ_upper   = OPRA_LowPQ_upperCI
+    ),
+
+  # Treatment failure: combined models with adjustment for possible genetic model misspecification
+  CIR_360_sens_analyses %>%
+    filter(Method == "TTEPv3Rs_misspec") %>%
+    transmute(
+      row_order = 4L,
+      row_label = paste0(
+        "Any <i>P. vivax</i> treatment failure",
+        "<br><i>Combined models adjusted for possible",
+        "<br>genetic model misspecification**</i>"
+      ),
+      NoPQ_CIR   = OPRA_NoPQ_CIR,
+      NoPQ_lower = OPRA_NoPQ_lowerCI,
+      NoPQ_upper = OPRA_NoPQ_upperCI,
+      PQ_CIR     = OPRA_LowPQ_CIR,
+      PQ_lower   = OPRA_LowPQ_lowerCI,
+      PQ_upper   = OPRA_LowPQ_upperCI
+    ),
+
+  # Treatment failure: combined models, with missing outputs using the TTE model P(failure)
+  CIR_360_anyrec_TTEPv3Rs_summary %>%
+    filter(Method == "TTE-Pv3Rs") %>%
+    transmute(
+      row_order = 5L,
+      row_label = paste0(
+        "Any <i>P. vivax</i> treatment failure",
+        "<br><i>Combined models***</i>"
+      ),
+      NoPQ_CIR   = OPRA_NoPQ_CIR,
+      NoPQ_lower = OPRA_NoPQ_lowerCI,
+      NoPQ_upper = OPRA_NoPQ_upperCI,
+      PQ_CIR     = OPRA_LowPQ_CIR,
+      PQ_lower   = OPRA_LowPQ_lowerCI,
+      PQ_upper   = OPRA_LowPQ_upperCI
+    )
+) %>%
+  arrange(row_order)
+
+
+#----------------------------
+# 2) Add row positions and formatted labels
+#----------------------------
+
+OPRA_CIR_sens_plot_df <- OPRA_CIR_sens_plot_df %>%
+  mutate(
+    # Row 1 is the top row; row 5 is the bottom row
+    y = 5:1,
+
+    # Convert CIR and CIs to percentages for plotting/text
+    NoPQ_CIR_pct   = 100 * NoPQ_CIR,
+    NoPQ_lower_pct = 100 * NoPQ_lower,
+    NoPQ_upper_pct = 100 * NoPQ_upper,
+
+    PQ_CIR_pct   = 100 * PQ_CIR,
+    PQ_lower_pct = 100 * PQ_lower,
+    PQ_upper_pct = 100 * PQ_upper,
+
+    # Numerical labels for the two treatment groups
+    NoPQ_label = sprintf(
+      "%.1f%% (%.1f–%.1f)",
+      NoPQ_CIR_pct,
+      NoPQ_lower_pct,
+      NoPQ_upper_pct
+    ),
+
+    PQ_label = sprintf(
+      "%.1f%% (%.1f–%.1f)",
+      PQ_CIR_pct,
+      PQ_lower_pct,
+      PQ_upper_pct
+    )
+  )
+
+
+#----------------------------
+# 3) Row-label panel
+#----------------------------
+
+OPRA_CIR_label_panel <- ggplot(
+  OPRA_CIR_sens_plot_df
+) +
+  ggtext::geom_richtext(
+    aes(
+      x = 0,
+      y = y,
+      label = row_label
+    ),
+    hjust = 0,
+    vjust = 0.5,
+    fill = NA,
+    label.color = NA,
+    label.padding = unit(c(0, 0, 0, 0), "pt"),
+    label.margin = margin(0, 0, 0, 0),
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 5, 10, 10)
+  )
+
+
+#----------------------------
+# 4) No primaquine CIR plot
+#----------------------------
+
+OPRA_CIR_NoPQ_plot <- ggplot(
+  OPRA_CIR_sens_plot_df,
+  aes(
+    x = NoPQ_CIR_pct,
+    y = y
+  )
+) +
+  geom_errorbarh(
+    aes(
+      xmin = NoPQ_lower_pct,
+      xmax = NoPQ_upper_pct
+    ),
+    height = 0,
+    linewidth = 0.8,
+    colour = "#D55E00"
+  ) +
+  geom_point(
+    size = 2.8,
+    colour = "#D55E00"
+  ) +
+  scale_x_continuous(
+    limits = c(30, 80),
+    breaks = c(40, 50, 60, 70, 80),
+    labels = c("40", "50", "60", "70", "80"),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0.5, 5.5),
+    breaks = 1:5,
+    labels = NULL
+  ) +
+  labs(
+    x = "Risk (%)",
+    y = NULL
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank(),
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+#----------------------------
+# Add // break directly over x-axis
+#----------------------------
+
+OPRA_CIR_NoPQ_plot_grob <- ggplotGrob(OPRA_CIR_NoPQ_plot)
+
+# Find the panel viewport
+panel_index <- which(
+  OPRA_CIR_NoPQ_plot_grob$layout$name == "panel"
+)
+
+# Add the two diagonal break marks
+OPRA_CIR_NoPQ_plot_grob <- gtable::gtable_add_grob(
+  OPRA_CIR_NoPQ_plot_grob,
+  grobs = grid::grobTree(
+    grid::segmentsGrob(
+      x0 = grid::unit(0.052, "npc"),
+      x1 = grid::unit(0.065, "npc"),
+      y0 = grid::unit(-0.015, "npc"),
+      y1 = grid::unit(0.015, "npc"),
+      gp = grid::gpar(linewidth = 0.5)
+    ),
+    grid::segmentsGrob(
+      x0 = grid::unit(0.073, "npc"),
+      x1 = grid::unit(0.086, "npc"),
+      y0 = grid::unit(-0.015, "npc"),
+      y1 = grid::unit(0.015, "npc"),
+      gp = grid::gpar(linewidth = 0.5)
+    )
+  ),
+  t = OPRA_CIR_NoPQ_plot_grob$layout$t[panel_index],
+  l = OPRA_CIR_NoPQ_plot_grob$layout$l[panel_index],
+  b = OPRA_CIR_NoPQ_plot_grob$layout$b[panel_index],
+  r = OPRA_CIR_NoPQ_plot_grob$layout$r[panel_index],
+  z = Inf,
+  clip = "off"
+)
+
+OPRA_CIR_NoPQ_plot_grob
+
+
+#----------------------------
+# 5) No primaquine text panel
+#----------------------------
+
+OPRA_CIR_NoPQ_text_panel <- ggplot(
+  OPRA_CIR_sens_plot_df
+) +
+  geom_text(
+    aes(
+      x = 0.5,
+      y = y,
+      label = NoPQ_label
+    ),
+    hjust = 0.5,
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# 6) Low-dose primaquine CIR plot
+#----------------------------
+
+OPRA_CIR_LowPQ_plot <- ggplot(
+  OPRA_CIR_sens_plot_df,
+  aes(
+    x = PQ_CIR_pct,
+    y = y
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.4,
+    colour = "grey55"
+  ) +
+  geom_errorbarh(
+    aes(
+      xmin = PQ_lower_pct,
+      xmax = PQ_upper_pct
+    ),
+    height = 0,
+    linewidth = 0.8,
+    colour = "#0072B2"
+  ) +
+  geom_point(
+    size = 2.8,
+    colour = "#0072B2"
+  ) +
+  scale_x_continuous(
+    limits = c(0, 50),
+    breaks = seq(0, 50, by = 10),
+    labels = seq(0, 50, by = 10),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0.5, 5.5),
+    breaks = 1:5,
+    labels = NULL
+  ) +
+  labs(
+    x = "Risk (%)",
+    y = NULL
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank(),
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+#----------------------------
+# 7) Low-dose primaquine text panel
+#----------------------------
+
+OPRA_CIR_LowPQ_text_panel <- ggplot(
+  OPRA_CIR_sens_plot_df
+) +
+  geom_text(
+    aes(
+      x = 0.5,
+      y = y,
+      label = PQ_label
+    ),
+    hjust = 0.5,
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# 8) Heading row
+#----------------------------
+
+OPRA_CIR_heading_panel <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "No primaquine",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 10)
+  )
+
+
+OPRA_CIR_heading_text1 <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "Risk (95%CI)",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+OPRA_CIR_heading_LowPQ <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "Low-dose primaquine",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+OPRA_CIR_heading_text2 <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "Risk (95%CI)",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# OPRA heading
+#----------------------------
+
+OPRA_CIR_heading_trial <- ggplot() +
+  annotate(
+    "text",
+    x = 0,
+    y = 0.5,
+    label = "a   OPRA",
+    hjust = 0,
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 10)
+  )
+
+
+#----------------------------
+# 9) Assemble the heading row
+#----------------------------
+
+OPRA_CIR_heading_row <-
+  OPRA_CIR_heading_trial +
+  OPRA_CIR_heading_panel +
+  OPRA_CIR_heading_text1 +
+  OPRA_CIR_heading_LowPQ +
+  OPRA_CIR_heading_text2 +
+  patchwork::plot_layout(
+    widths = c(2.8, 4.0, 1.8, 4.0, 1.8)
+  )
+
+OPRA_CIR_heading_row
+
+
+#----------------------------
+# 10) Assemble the four data columns
+#----------------------------
+
+OPRA_CIR_data_row <-
+  OPRA_CIR_label_panel +
+  OPRA_CIR_NoPQ_plot_grob +
+  OPRA_CIR_NoPQ_text_panel +
+  OPRA_CIR_LowPQ_plot +
+  OPRA_CIR_LowPQ_text_panel +
+  patchwork::plot_layout(
+    widths = c(2.8, 4.0, 1.8, 4.0, 1.8)
+  )
+
+OPRA_CIR_data_row
+
+
+#----------------------------
+# 11) Final OPRA figure
+#----------------------------
+
+OPRA_CIR_sensitivity_figure <-
+  OPRA_CIR_heading_row /
+  OPRA_CIR_data_row +
+  patchwork::plot_layout(
+    heights = c(0.7, 4)
+  )
+
+OPRA_CIR_sensitivity_figure
+
+
+# Save plot
+#ggsave("../Figures/Saved figures as PNG files/OPRA_CIR_sensitivity_figure.png", plot = OPRA_CIR_sensitivity_figure, width = 20, height = 10, dpi = 300, bg = "white")
+
+
+```
+
+### IMPROV Ethiopia
+
+# Make a plot of the CIR estimated using different methods
+
+```{r}
+
+#===========================================================
+# IMPROV Ethiopia CIR sensitivity-analysis figure
+#===========================================================
+
+#----------------------------
+# 1) Prepare plotting data
+#----------------------------
+
+IE_CIR_sens_plot_df <- bind_rows(
+
+  # Symptomatic P. vivax recurrence
+  CIR_360_anyrec_TTEPv3Rs_summary %>%
+    filter(Method == "Any_rec") %>%
+    transmute(
+      row_order = 1L,
+      row_label = "Symptomatic <i>P. vivax</i> recurrence",
+      NoPQ_CIR   = IE_NoPQ_CIR,
+      NoPQ_lower = IE_NoPQ_lowerCI,
+      NoPQ_upper = IE_NoPQ_upperCI,
+      PQ_CIR     = IE_HighPQ_CIR,
+      PQ_lower   = IE_HighPQ_lowerCI,
+      PQ_upper   = IE_HighPQ_upperCI
+    ),
+
+  # Treatment failure: time-to-recurrence model only
+  CIR_360_sens_analyses %>%
+    filter(Method == "TTE_only") %>%
+    transmute(
+      row_order = 2L,
+      row_label = paste0(
+        "Symptomatic <i>P. vivax</i> treatment failure",
+        "<br><i>Time-to-recurrence model only</i>"
+      ),
+      NoPQ_CIR   = IE_NoPQ_CIR,
+      NoPQ_lower = IE_NoPQ_lowerCI,
+      NoPQ_upper = IE_NoPQ_upperCI,
+      PQ_CIR     = IE_HighPQ_CIR,
+      PQ_lower   = IE_HighPQ_lowerCI,
+      PQ_upper   = IE_HighPQ_upperCI
+    ),
+
+  # Treatment failure: genetic model only, with missing outputs using the Pv3Rs mean P(failure)
+  CIR_360_sens_analyses %>%
+    filter(Method == "Pv3Rs_missing_meanPv3Rs") %>%
+    transmute(
+      row_order = 3L,
+      row_label = paste0(
+        "Symptomatic <i>P. vivax</i> treatment failure",
+        "<br><i>Genetic model only*</i>"
+      ),
+      NoPQ_CIR   = IE_NoPQ_CIR,
+      NoPQ_lower = IE_NoPQ_lowerCI,
+      NoPQ_upper = IE_NoPQ_upperCI,
+      PQ_CIR     = IE_HighPQ_CIR,
+      PQ_lower   = IE_HighPQ_lowerCI,
+      PQ_upper   = IE_HighPQ_upperCI
+    ),
+
+  # Treatment failure: combined models adjusted for possible genetic model misspecification
+  CIR_360_sens_analyses %>%
+    filter(Method == "TTEPv3Rs_misspec") %>%
+    transmute(
+      row_order = 4L,
+      row_label = paste0(
+        "Symptomatic <i>P. vivax</i> treatment failure",
+        "<br><i>Combined models adjusted for possible",
+        "<br>genetic model misspecification**</i>"
+      ),
+      NoPQ_CIR   = IE_NoPQ_CIR,
+      NoPQ_lower = IE_NoPQ_lowerCI,
+      NoPQ_upper = IE_NoPQ_upperCI,
+      PQ_CIR     = IE_HighPQ_CIR,
+      PQ_lower   = IE_HighPQ_lowerCI,
+      PQ_upper   = IE_HighPQ_upperCI
+    ),
+
+  # Treatment failure: combined models, with missing outputs using the TTE model P(failure)
+  CIR_360_anyrec_TTEPv3Rs_summary %>%
+    filter(Method == "TTE-Pv3Rs") %>%
+    transmute(
+      row_order = 5L,
+      row_label = paste0(
+        "Symptomatic <i>P. vivax</i> treatment failure",
+        "<br><i>Combined models***</i>"
+      ),
+      NoPQ_CIR   = IE_NoPQ_CIR,
+      NoPQ_lower = IE_NoPQ_lowerCI,
+      NoPQ_upper = IE_NoPQ_upperCI,
+      PQ_CIR     = IE_HighPQ_CIR,
+      PQ_lower   = IE_HighPQ_lowerCI,
+      PQ_upper   = IE_HighPQ_upperCI
+    )
+) %>%
+  arrange(row_order)
+
+
+#----------------------------
+# 2) Add row positions and formatted labels
+#----------------------------
+
+IE_CIR_sens_plot_df <- IE_CIR_sens_plot_df %>%
+  mutate(
+    # # Row 1 is the top row; row 4 is the bottom row
+    # y = 4:1,
+    # Row 1 is the top row; row 5 is the bottom row
+    y = 5:1,
+
+    # Convert CIR and CIs to percentages for plotting/text
+    NoPQ_CIR_pct   = 100 * NoPQ_CIR,
+    NoPQ_lower_pct = 100 * NoPQ_lower,
+    NoPQ_upper_pct = 100 * NoPQ_upper,
+
+    PQ_CIR_pct   = 100 * PQ_CIR,
+    PQ_lower_pct = 100 * PQ_lower,
+    PQ_upper_pct = 100 * PQ_upper,
+
+    # Numerical labels for the two treatment groups
+    NoPQ_label = sprintf(
+      "%.1f%% (%.1f–%.1f)",
+      NoPQ_CIR_pct,
+      NoPQ_lower_pct,
+      NoPQ_upper_pct
+    ),
+
+    PQ_label = sprintf(
+      "%.1f%% (%.1f–%.1f)",
+      PQ_CIR_pct,
+      PQ_lower_pct,
+      PQ_upper_pct
+    )
+  )
+
+
+#----------------------------
+# 3) Row-label panel
+#----------------------------
+
+IE_CIR_label_panel <- ggplot(
+  IE_CIR_sens_plot_df
+) +
+  ggtext::geom_richtext(
+    aes(
+      x = 0,
+      y = y,
+      label = row_label
+    ),
+    hjust = 0,
+    vjust = 0.5,
+    fill = NA,
+    label.color = NA,
+    label.padding = unit(c(0, 0, 0, 0), "pt"),
+    label.margin = margin(0, 0, 0, 0),
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 5, 10, 10)
+  )
+
+
+#----------------------------
+# 4) No primaquine CIR plot
+#----------------------------
+
+IE_CIR_NoPQ_plot <- ggplot(
+  IE_CIR_sens_plot_df,
+  aes(
+    x = NoPQ_CIR_pct,
+    y = y
+  )
+) +
+  geom_errorbarh(
+    aes(
+      xmin = NoPQ_lower_pct,
+      xmax = NoPQ_upper_pct
+    ),
+    height = 0,
+    linewidth = 0.8,
+    colour = "#D55E00"
+  ) +
+  geom_point(
+    size = 2.8,
+    colour = "#D55E00"
+  ) +
+  scale_x_continuous(
+    limits = c(30, 80),
+    breaks = c(40, 50, 60, 70, 80),
+    labels = c("40", "50", "60", "70", "80"),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0.5, 5.5),
+    breaks = 1:5,
+    labels = NULL
+  ) +
+  labs(
+    x = "Risk (%)",
+    y = NULL
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank(),
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+#----------------------------
+# Add // break directly over x-axis
+#----------------------------
+
+IE_CIR_NoPQ_plot_grob <- ggplotGrob(IE_CIR_NoPQ_plot)
+
+# Find the panel viewport
+panel_index <- which(
+  IE_CIR_NoPQ_plot_grob$layout$name == "panel"
+)
+
+# Add the two diagonal break marks
+IE_CIR_NoPQ_plot_grob <- gtable::gtable_add_grob(
+  IE_CIR_NoPQ_plot_grob,
+  grobs = grid::grobTree(
+    grid::segmentsGrob(
+      x0 = grid::unit(0.052, "npc"),
+      x1 = grid::unit(0.065, "npc"),
+      y0 = grid::unit(-0.015, "npc"),
+      y1 = grid::unit(0.015, "npc"),
+      gp = grid::gpar(linewidth = 0.5)
+    ),
+    grid::segmentsGrob(
+      x0 = grid::unit(0.073, "npc"),
+      x1 = grid::unit(0.086, "npc"),
+      y0 = grid::unit(-0.015, "npc"),
+      y1 = grid::unit(0.015, "npc"),
+      gp = grid::gpar(linewidth = 0.5)
+    )
+  ),
+  t = IE_CIR_NoPQ_plot_grob$layout$t[panel_index],
+  l = IE_CIR_NoPQ_plot_grob$layout$l[panel_index],
+  b = IE_CIR_NoPQ_plot_grob$layout$b[panel_index],
+  r = IE_CIR_NoPQ_plot_grob$layout$r[panel_index],
+  z = Inf,
+  clip = "off"
+)
+
+IE_CIR_NoPQ_plot_grob
+
+
+#----------------------------
+# 5) No primaquine text panel
+#----------------------------
+
+IE_CIR_NoPQ_text_panel <- ggplot(
+  IE_CIR_sens_plot_df
+) +
+  geom_text(
+    aes(
+      x = 0.5,
+      y = y,
+      label = NoPQ_label
+    ),
+    hjust = 0.5,
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# 6) High-dose primaquine CIR plot
+#----------------------------
+
+IE_CIR_HighPQ_plot <- ggplot(
+  IE_CIR_sens_plot_df,
+  aes(
+    x = PQ_CIR_pct,
+    y = y
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.4,
+    colour = "grey55"
+  ) +
+  geom_errorbarh(
+    aes(
+      xmin = PQ_lower_pct,
+      xmax = PQ_upper_pct
+    ),
+    height = 0,
+    linewidth = 0.8,
+    colour = "#006D5B"
+  ) +
+  geom_point(
+    size = 2.8,
+    colour = "#006D5B"
+  ) +
+  scale_x_continuous(
+    limits = c(0, 50),
+    breaks = seq(0, 50, by = 10),
+    labels = seq(0, 50, by = 10),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0.5, 5.5),
+    breaks = 1:5,
+    labels = NULL
+  ) +
+  labs(
+    x = "Risk (%)",
+    y = NULL
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank(),
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+#----------------------------
+# 7) High-dose primaquine text panel
+#----------------------------
+
+IE_CIR_HighPQ_text_panel <- ggplot(
+  IE_CIR_sens_plot_df
+) +
+  geom_text(
+    aes(
+      x = 0.5,
+      y = y,
+      label = PQ_label
+    ),
+    hjust = 0.5,
+    size = 3.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 5.5),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# 8) Heading row
+#----------------------------
+
+IE_CIR_heading_panel <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "No primaquine",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 10)
+  )
+
+
+IE_CIR_heading_text1 <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "Risk (95%CI)",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+IE_CIR_heading_HighPQ <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "High-dose primaquine",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 0)
+  )
+
+
+IE_CIR_heading_text2 <- ggplot() +
+  annotate(
+    "text",
+    x = 0.5, y = 0.5,
+    label = "Risk (95%CI)",
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#----------------------------
+# IMPROV Ethiopia heading
+#----------------------------
+
+IE_CIR_heading_trial <- ggplot() +
+  annotate(
+    "text",
+    x = 0,
+    y = 0.5,
+    label = "b   IMPROV (Ethiopia)",
+    hjust = 0,
+    fontface = "bold",
+    size = 4.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0, 1),
+    clip = "off"
+  ) +
+  theme_void(
+    base_size = 15
+  ) +
+  theme(
+    plot.margin = margin(10, 5, 4, 10)
+  )
+
+
+#----------------------------
+# 9) Assemble the heading row
+#----------------------------
+
+IE_CIR_heading_row <-
+  IE_CIR_heading_trial +
+  IE_CIR_heading_panel +
+  IE_CIR_heading_text1 +
+  IE_CIR_heading_HighPQ +
+  IE_CIR_heading_text2 +
+  patchwork::plot_layout(
+    widths = c(2.8, 4.0, 1.8, 4.0, 1.8)
+  )
+
+IE_CIR_heading_row
+
+
+#----------------------------
+# 10) Assemble the four data columns
+#----------------------------
+
+IE_CIR_data_row <-
+  IE_CIR_label_panel +
+  IE_CIR_NoPQ_plot_grob +
+  IE_CIR_NoPQ_text_panel +
+  IE_CIR_HighPQ_plot +
+  IE_CIR_HighPQ_text_panel +
+  patchwork::plot_layout(
+    widths = c(2.8, 4.0, 1.8, 4.0, 1.8)
+  )
+
+IE_CIR_data_row
+
+
+#----------------------------
+# 11) Final IMPROV Ethiopia figure
+#----------------------------
+
+IE_CIR_sensitivity_figure <-
+  IE_CIR_heading_row /
+  IE_CIR_data_row +
+  patchwork::plot_layout(
+    heights = c(0.7, 4)
+  )
+
+IE_CIR_sensitivity_figure
+
+
+# Save plot
+#ggsave("../Figures/Saved figures as PNG files/IE_CIR_sensitivity_figure.png", plot = IE_CIR_sensitivity_figure, width = 20, height = 10, dpi = 300, bg = "white")
+
+
+```
+
+# Now create a panelled version of the figure
+
+```{r}
+
+#===========================================================
+# Combined OPRA and IMPROV Ethiopia CIR sensitivity figure
+#===========================================================
+
+library(patchwork)
+
+#----------------------------
+# 1) Combine vertically
+#   a = OPRA (top)
+#   b = IMPROV Ethiopia (bottom)
+#   Panel labels already included in trial headings
+#----------------------------
+
+OPRA_IE_CIR_sensitivity_figure <-
+  patchwork::wrap_plots(
+    patchwork::wrap_elements(full = OPRA_CIR_sensitivity_figure),
+    patchwork::wrap_elements(full = IE_CIR_sensitivity_figure),
+    ncol = 1,
+    heights = c(1, 1)
+  ) &
+  theme(
+    plot.margin = margin(0, 0, 0, 0)
+  )
+
+OPRA_IE_CIR_sensitivity_figure
+
+
+#----------------------------
+# 2) Save portrait figure
+#----------------------------
+
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_CIR_sensitivity_figure_panelled.png", plot = OPRA_IE_CIR_sensitivity_figure, width = 14, height = 9, dpi = 300, bg = "white")
+
+```
+

@@ -1,0 +1,1164 @@
+---
+title: "Time-to-event model of vivax recurrence"
+author: "Emily Groves - adapted from the original model that was built by James Watson"
+output:
+  html_document:
+    fig_caption: yes
+    keep_md: yes
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+
+
+```{r, echo=F}
+
+### RMarkdown file for time-to-first event analysis
+
+# set up Rmd file
+knitr::opts_chunk$set(cache = TRUE, cache.comments = FALSE, 
+                      echo = TRUE, include = TRUE, cache.lazy = F,
+                      fig.width = 7, fig.height = 7,
+                      fig.pos = 'H', 
+                      dev = 'png', dpi = 300)
+
+# Install and/or load all required packages
+source('required_packages.R')
+new.pkg <- pkgs[!(pkgs %in% installed.packages()[, "Package"])]
+if(length(new.pkg) > 0){ # Install using .R script
+  stop('Please run the script Install_and_load_required_packages.R before returning to this script. Thanks.')}else{
+    sapply(pkgs, require, character.only = TRUE) # Load all packages
+  }
+
+```
+
+# Model for IMPROV Ethiopia data
+
+- N.B. handle high-dose PQ treatments (PQ 7mg/kg over 7 days, and PQ 7mg/kg over 14 days) the same.
+
+# Preliminaries
+
+```{r, echo=FALSE}
+# Note that recompilation is necessary on different platforms
+RECOMPILE_MODELS = T
+RUN_MODELS = F
+
+```
+
+# Load the data - dataset with first event only
+
+```{r}
+dat = haven::read_dta('Data/IE_Time_Data_first_event.dta')
+```
+
+# Prepare the data
+
+```{r}
+
+# Create arm_num based on randomised treatment arm
+dat$arm_num <- NA_character_
+
+dat$arm_num[dat$rxarm_exp == "CQ"] <- "no_PQ"
+
+dat$arm_num[dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")] <- "PQ"
+
+# Check treatment allocation
+table(dat$rxarm_exp)
+table(dat$arm_num, useNA = "ifany")
+
+
+# Create arm_num as a numeric vector
+dat$numeric_drug = as.integer(recode(dat$arm_num,
+                                     'no_PQ' = 1,
+                                     'PQ' = 2))
+
+# Check numeric treatment allocation
+table(dat$numeric_drug, useNA = "ifany")
+
+
+# Create no PQ and PQ vectors
+# NB. These are at episode level rather than patient level
+noPQ_ep = which(dat$numeric_drug == 1)
+PQ_ep = which(dat$numeric_drug == 2)
+
+
+# Store patient IDs internally as factors
+dat$patientid = factor(dat$patientid)
+
+# Store patient IDs in the dataset as integers in a new column called ID
+dat$ID = as.integer(dat$patientid)
+dat = arrange(dat, ID, episode)
+
+
+# Create vector (ids) containing each unique patient ID as an integer
+ids = unique(dat$ID)
+
+# Store the number of unique IDs as an integer in variable N
+N = as.integer(length(ids))
+
+
+# Identity mapping for all patients, regardless of whether treated with PQ
+# (patient j -> rank j)
+ID_mapped_to_rank <- seq_len(N)
+
+
+# Create a vector that maps the nth person to 0 if they were randomised to receive PQ, or to their rank if they were not randomised to receive PQ
+noPMQ_ind = which(dat$arm_num != "PQ")
+N_noPMQ = length(unique(dat$ID[noPMQ_ind]))
+ID_mapped_to_noPMQ_rank = rep(0, N)
+
+index = 1
+for(id in 1:N){
+  ind = which(dat$ID == id)
+  if(!2 %in% dat$numeric_drug[ind]){
+    ID_mapped_to_noPMQ_rank[id] = index
+    index = index + 1
+  }
+}
+
+
+# Create a vector that maps the nth person to 0 if they were not randomised to receive PQ, or to their rank if they were randomised to receive PQ
+PMQ_ind = which(dat$arm_num == "PQ")
+N_PMQ = length(unique(dat$ID[PMQ_ind]))
+ID_mapped_to_PMQ_rank = rep(0, N)
+
+index = 1
+for(id in 1:N){
+  ind = which(dat$ID == id)
+  if(2 %in% dat$numeric_drug[ind]){
+    ID_mapped_to_PMQ_rank[id] = index
+    index = index + 1
+  }
+}
+
+
+# Create logical vector where ind=TRUE for each patient's first entry
+ind = !duplicated(dat$ID)
+
+
+# Create a patient-level vector of whether the patient was randomised
+# to no PQ or PQ
+drug_received = dat$numeric_drug[ind]
+
+
+# Summarise the number of individuals, intervals, observed events and censored
+writeLines(sprintf(
+  'The model uses data on %s individuals with a total of %s intervals (%s observed and %s censored)',
+  length(unique(dat$patientid)),
+  nrow(dat),
+  sum(dat$Censored == 0),
+  sum(dat$Censored == 1)
+))
+
+
+### Calculate the mean total recorded follow-up time (FU_time) by PQ group, among patients who did not experience a symptomatic Pv recurrence prior to Pf monoinfection or end of f-up.
+### NB. Censored=1 includes patients censored at their first Pf monoinfection or at the end of follow-up (one row per patient).
+### IMPORTANT: FU_time represents the patient's total recorded follow-up duration, NOT necessarily the time until censoring in the time-to-event analysis.
+### For patients censored at a Pf monoinfection, FU_time may extend beyond the Pf infection, whereas Time_to_event represents the time until that Pf infection (i.e. the censoring time).
+###
+### Therefore, mean(FU_time) gives the mean total recorded follow-up duration among censored patients, NOT the mean time until censoring. 
+### To calculate the latter, use mean(Time_to_event) instead.
+
+dat %>%
+  filter(Censored == 1) %>%
+  distinct(patientid, PQ, FU_time) %>%
+  mutate(PQ_group = factor(PQ, levels = c(0, 1),
+                           labels = c("No PQ", "PQ"))) %>%
+  group_by(PQ_group) %>%
+  summarise(
+    mean_fu_time = mean(FU_time, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    text = paste0(
+      "The mean total recorded follow-up time for the ",
+      n, " patients in the ",
+      PQ_group,
+      " treatment group who did not experience a symptomatic Pv recurrence was ",
+      round(mean_fu_time, 1), " days."
+    )
+  ) %>%
+  pull(text) %>%
+  writeLines()
+
+```
+
+# Prior specification
+
+```{r}
+# Priors hard coded in Stan model file
+
+```
+
+
+# Descriptives
+
+```{r}
+
+writeLines(
+  sprintf(
+    'In IMPROV Ethiopia there are %s individuals with a total of %s intervals (%s observed and %s censored.) 
+    %s of %s were randomised to receive CQ - the mean time to recurrence was %s days (median %s days). 
+    %s were randomised to receive CQ+PQ7 - the mean time to recurrence was %s days (median %s days). 
+    %s were randomised to receive CQ+PQ7 7d - the mean time to recurrence was %s days (median %s days). 
+    %s were randomised to receive CQ+PQ7 14d - the mean time to recurrence was %s days (median %s days).',
+      length(unique(dat$patientid)),
+      nrow(dat),
+      sum(dat$Censored == 0),
+      sum(dat$Censored == 1),
+
+      # CQ
+      sum(dat$Censored == 0 & dat$rxarm_exp == "CQ"),
+      sum(dat$Censored == 0),
+      round(mean(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ"], na.rm = TRUE), 1),
+      sprintf(
+        "%.1f (IQR %.1f–%.1f)",
+        median(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ"], na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ"], 0.25, na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ"], 0.75, na.rm = TRUE)
+      ),
+
+      # CQ+PQ7 pooled
+      sum(dat$Censored == 0 & dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")),
+      round(mean(dat$Time_to_event[
+        dat$Censored == 0 &
+          dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")
+      ], na.rm = TRUE), 1),
+      sprintf(
+        "%.1f (IQR %.1f–%.1f)",
+        median(dat$Time_to_event[
+          dat$Censored == 0 &
+            dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")
+        ], na.rm = TRUE),
+        quantile(dat$Time_to_event[
+          dat$Censored == 0 &
+            dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")
+        ], 0.25, na.rm = TRUE),
+        quantile(dat$Time_to_event[
+          dat$Censored == 0 &
+            dat$rxarm_exp %in% c("CQ_PQ7 7d", "CQ_PQ7 14d")
+        ], 0.75, na.rm = TRUE)
+      ),
+
+      # CQ+PQ7 7d
+      sum(dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 7d"),
+      round(mean(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 7d"], na.rm = TRUE), 1),
+      sprintf(
+        "%.1f (IQR %.1f–%.1f)",
+        median(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 7d"], na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 7d"], 0.25, na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 7d"], 0.75, na.rm = TRUE)
+      ),
+
+      # CQ+PQ7 14d
+      sum(dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 14d"),
+      round(mean(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 14d"], na.rm = TRUE), 1),
+      sprintf(
+        "%.1f (IQR %.1f–%.1f)",
+        median(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 14d"], na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 14d"], 0.25, na.rm = TRUE),
+        quantile(dat$Time_to_event[dat$Censored == 0 & dat$rxarm_exp == "CQ_PQ7 14d"], 0.75, na.rm = TRUE)
+      )
+  )
+)
+
+```
+
+# No. of recurrences in the PQ arms
+
+```{r}
+# Total time at risk (in days) for episodes with PQ = 1
+total_time_days_pq <- sum(dat$Time_to_event[dat$PQ == 1], na.rm = TRUE)
+
+# Convert to person-years
+person_years_pq <- total_time_days_pq / 365
+
+# Number of recurrences where preceding Rx was PQ
+total_recurrences_pq <- sum(dat$PQ == 1 & dat$Censored == 0)
+
+# Recurrence rate per person-year (PQ-treated intervals)
+recurrence_rate_pq <- total_recurrences_pq / person_years_pq
+
+writeLines(
+  sprintf(
+    'In IMPROV Ethiopia there were %s individuals treated with PQ. The first event for %s of these patients was a mono- or mixed Pv recurrence.
+    The recurrence rate per person-year based on these time intervals after PQ was %s.
+    Time to first recurrence after PQ was therefore ~%s years.',
+      length(unique(dat$patientid[dat$PQ == 1])),
+      sum(dat$PQ == 1 & dat$Censored == 0),
+      recurrence_rate_pq,
+      (1/recurrence_rate_pq)))
+```
+
+# Kaplan-Meier curves by treatment (PQ or no PQ)
+
+```{r}
+# Load libraries
+library(survival)
+library(survminer)
+library(xfun)
+
+# Recurrence variable: 1 = recurrence, 0 = censored
+dat$rec <- ifelse(dat$Censored == 0, 1, 0)
+
+# Make treatment a factor (categorical variable) with labels
+dat$Rx <- factor(dat$PQ, levels = c(0, 1), labels = c("No PQ", "PQ"))
+
+# Create survival object
+surv_obj <- Surv(time = dat$Time_to_event, event = dat$rec)
+
+# Fit KM curves by PQ treatment group
+km_fit <- survfit(surv_obj ~ Rx, data = dat)
+
+# Plot with ggsurvplot
+# --- choose base font size ---
+base_font <- 12
+
+# --- create ggsurvplot with all formatting provided through arguments ---
+res <- ggsurvplot(
+  km_fit,
+  data = dat,
+  pval = F,                # log-rank test p-value
+  conf.int = T,            # confidence intervals
+  risk.table = T,          # show number at risk
+  risk.table.height = 0.25,
+
+  # Keep group labels in the risk table
+  risk.table.y.text = T,         # show "No PQ" / "PQ"
+
+  # Make the "Number at risk" title same size as main plot text
+  risk.table.title = "Number at risk",
+  font.risk.table.title = c(base_font - 2, "plain"),
+  
+  # Make the numbers in the risk table the same size as axis ticks
+  # NOTE: this controls the risk-table text elements (x axis numbers and y labels)
+  font.risk.table = c(base_font - 2, "plain"),
+  risk.table.y.text.col = T,    # keep labels coloured
+
+  # Main plot look
+  legend.title = "Kaplan-Meier plot for IMPROV Ethiopia by PQ treatment",
+  legend.labs = c("No PQ", "PQ"),
+  xlab = "Time to recurrence (days)",
+  ylab = "Recurrence-free survival probability",
+  ggtheme = theme_minimal(base_size = base_font),
+  censor.shape = 16,
+  censor.size = 1.5
+)
+
+# remove only the risk-table's y-axis title (safe: uses labs(), not theme merging)
+res$table <- res$table + labs(y = NULL)
+
+# Print the combined plot
+print(res)
+
+# Estimate the cumulative incidence risk of recurrence per Rx group from this at 1 year
+# 1 - the survival probability at day 365 by group
+s365 <- summary(km_fit, times = 365, extend = TRUE)
+1 - s365$surv
+
+```
+
+# Compile and run stan model
+
+```{r}
+# Set up parameters for the MCMC runs
+Chains = 8 
+options(mc.cores = Chains)
+IT = 10^5 
+WarmUp = .5*IT
+thin = 400 
+Seed = 12345 # Fixed seed for reproducibility
+
+# Put the data into stan format
+Time_data_1 =list(N         = N,
+                  # Number of individuals
+                  Neps      = as.integer(nrow(dat)),
+                  # Number of durations
+                  PQ        = as.integer(dat$PQ),
+                  # Durations where PQ given (PQ=1) or not (PQ=0)
+                  Durations = as.double(dat$Time_to_event),
+                  # Time to recurrence or time to censoring
+                  Censored  = as.integer(dat$Censored),
+                  # If the duration is right censored or not                  
+                  ID_of_Patient = dat$ID
+                  # the ID corresponding to each time interval
+)
+
+# Compile stan model - choose the desired model version
+mod0 = stan_model(file = 'StanModels/StanModel_IE_v0_emily.stan')
+# NB. this is the complied Stan model object
+
+
+# Run stan model (takes random starting values of parameters)
+if(RUN_MODELS){
+tic()
+mod0_Fit = sampling(mod0,
+                    data = Time_data_1,
+                    iter = IT,
+                    warmup = WarmUp,
+                    chains = Chains,
+                    thin = thin,
+                    seed = Seed)       # Ensures reproducibility
+toc()
+
+# Save or load
+save(mod0_Fit, file = 'Data/StanModels_mod0_IE_new3.RData')
+
+} else {
+  load('Data/StanModels_mod0_IE_new3.RData')
+}
+
+```
+
+# Diagnostics - Rhat and ESS
+
+```{r}
+
+# Print posterior summaries for key parameters.
+key_pars <- c("logit_p","PQ_effect","logit_EarlyL",
+              "inv_lambda","inv_gamma","schiz_shape","schiz_scale")
+
+print(mod0_Fit, pars = key_pars, probs = c(0.025, 0.5, 0.975))
+
+
+# Rhat (rhat), tail ESS (ess_tail), and bulk ESS (ess_bulk).
+library(posterior)
+
+draws <- as_draws_df(mod0_Fit)  # converts to a draws tibble
+pd <- summarise_draws(draws,
+                      ess_bulk = ess_bulk,
+                      ess_tail = ess_tail,
+                      rhat = rhat)
+
+# show worst tail ESS, worst bulk ESS, and largest Rhat
+pd %>% as.data.frame() %>% arrange(ess_tail) %>% head(20)   # smallest tail ESS
+pd %>% as.data.frame() %>% arrange(ess_bulk) %>% head(20)   # smallest bulk ESS
+pd %>% as.data.frame() %>% arrange(-rhat) %>% head(20)      # largest Rhat
+
+```
+
+# Check the diagnostics for the key influential parameters
+
+```{r}
+
+key_pars <- c(
+  "logit_p",
+  "PQ_effect",
+  "logit_EarlyL",
+  "inv_lambda",
+  "inv_gamma",
+  "schiz_shape",
+  "schiz_scale"
+)
+
+pd %>%
+  as.data.frame() %>%
+  filter(variable %in% key_pars) %>%
+  select(variable, ess_bulk, ess_tail, rhat)
+
+```
+
+# Traceplots
+
+```{r}
+par(las = 1, mfrow = c(2, 4))
+traceplot(mod0_Fit, pars = c('logit_p', 'logit_EarlyL','inv_gamma','inv_lambda','schiz_shape', 'schiz_scale','PQ_effect'))
+
+traceplot(mod0_Fit, pars = 'logit_p')
+traceplot(mod0_Fit, pars = 'logit_EarlyL')
+traceplot(mod0_Fit, pars = 'inv_gamma')
+traceplot(mod0_Fit, pars = 'inv_lambda')
+traceplot(mod0_Fit, pars = 'schiz_shape')
+traceplot(mod0_Fit, pars = 'schiz_scale')
+traceplot(mod0_Fit, pars = 'PQ_effect')
+
+# Extract posterior samples - length is the total no. of MCMC iterations across chains
+thetas_mod0 = extract(mod0_Fit)
+
+
+# Save posterior parameter samples
+IE_firstevent_posterior_parameter_estimates <- thetas_mod0
+save(
+  IE_firstevent_posterior_parameter_estimates,
+  file = "RData/TimingModel_IE/IE_firstevent_posterior_parameter_estimates_new3.RData"
+)
+
+```
+
+# Examine the joint posterior for logit(p) and delta
+
+```{r}
+
+library(ggplot2)
+
+ggplot(
+  as.data.frame(draws),
+  aes(x = logit_p, y = PQ_effect)
+) +
+  geom_point(alpha = 0.2) +
+  theme_classic() +
+  labs(
+    x = "logit(p)",
+    y = expression(delta),
+    title = "Joint posterior of logit(p) and delta"
+  )
+
+cor(draws$logit_p, draws$PQ_effect)
+
+```
+
+# Posterior relative risk of treatment failure with vs. without PQ
+
+```{r}
+
+library(posterior)
+library(dplyr)
+
+# Make the 1000 posterior draws into a df
+draws_df <- as_draws_df(mod0_Fit)
+
+# Calculate baseline P(failure without PQ), baseline P(failure with PQ), and RR of failure with compared to without PQ, for each draw
+draws_df <- draws_df %>%
+  mutate(
+    p_noPQ = plogis(logit_p),
+    p_PQ   = plogis(logit_p + PQ_effect),
+    RR_PQ  = p_PQ / p_noPQ
+  )
+
+draws_transformed <- as_draws_df(
+  draws_df[, c("p_noPQ", "p_PQ", "RR_PQ")]
+)
+
+# Median (95%CrI) for P(failure without PQ), P(failure with PQ), and RR of failure with compared to without PQ, plus MCMC diagnostics for derived treatment failure probabilities and relative risk
+summarise_draws(
+  draws_transformed,
+  median,
+  ~quantile(.x, 0.025),
+  ~quantile(.x, 0.975),
+  ess_bulk,
+  ess_tail,
+  rhat
+)
+
+writeLines(c(
+  sprintf(
+    "RR of treatment failure with PQ compared to without PQ - posterior: median %.3f (95%% CrI %.3f–%.3f)",
+    median(draws_df$RR_PQ),
+    quantile(draws_df$RR_PQ, 0.025),
+    quantile(draws_df$RR_PQ, 0.975)
+  )
+))
+
+```
+
+# Mean time to reinfection
+
+```{r}
+writeLines(sprintf('The mean time to reinfection in the IMPROV Ethiopia study based on time-to-first event intervals is ~%s years (95 CrI %s-%s)',
+                   round((1/quantile(thetas_mod0$lambda,probs = .5))/365,1), # median of the posterior draws, to 1d.p.
+                   round((1/quantile(thetas_mod0$lambda,probs = .975))/365,1), # 2.5th centile of the posterior draws, to 1d.p.
+                   round((1/quantile(thetas_mod0$lambda,probs = .025))/365,1) # 97.5th centile of the posterior draws, to 1d.p.
+))
+```
+
+### See separate Rmd file for parameter prior-to-posterior plots
+
+
+### Posterior summaries of parameters
+
+Posterior median values of parameters with 95% credible intervals (CrI)
+
+```{r}
+
+# Plot the posterior distributions for each parameter with their medians and 95%CrIs.
+# The posterior distribution comprises the distribution of parameter values across all posterior draws.
+
+#   inv_lambda    inv_λ         Mean time to reinfection.
+#   inv_gamma     inv_γ         Mean time to constant-rate treatment failure.
+
+#   schiz_scale   µ             Weibull scale parameter for periodic treatment failure.
+#   schiz_shape   k             Weibull shape parameter for periodic treatment failure.
+#   logit_EarlyL  logit q       Fixed population mixture weight of periodic versus constant-rate treatment failures.
+
+#   logit_p       logit p       Fixed population mixture weight of failures versus reinfections after treatment without PQ.
+#   PQ_effect     δ             Fixed effect of PQ treatment on the log-odds of failure (vs. reinfection). (δ is on the logit scale.)
+
+inv_logit <- function(x) 1 / (1 + exp(-x))
+
+#   inv_lambda    inv_λ         Mean time to reinfection.
+writeLines(sprintf('Mean time to reinfection (days): %s [%s;%s]', round(median(thetas_mod0$inv_lambda),0),
+                   round(quantile(thetas_mod0$inv_lambda, 0.025),0),
+                   round(quantile(thetas_mod0$inv_lambda, 0.975),0)))
+writeLines(sprintf('Mean time to reinfection (years): %s [%s;%s]', round(median(thetas_mod0$inv_lambda/365),2),
+                   round(quantile(thetas_mod0$inv_lambda/365, 0.025),2),
+                   round(quantile(thetas_mod0$inv_lambda/365, 0.975),2)))
+
+#   inv_gamma     inv_γ         Mean time to constant-rate treatment failure.
+writeLines(sprintf('Mean time to constant-rate treatment failure (days): %s [%s;%s]', round(median(thetas_mod0$inv_gamma),0),
+                   round(quantile(thetas_mod0$inv_gamma, 0.025),0),
+                   round(quantile(thetas_mod0$inv_gamma, 0.975),0)))
+
+#   schiz_scale   µ             Weibull scale parameter for periodic treatment failure.
+writeLines(sprintf('Weibull scale parameter for periodic treatment failure (days): %s [%s;%s]', round(median(thetas_mod0$schiz_scale),0),
+                   round(quantile(thetas_mod0$schiz_scale, 0.025),0),
+                   round(quantile(thetas_mod0$schiz_scale, 0.975),0)))
+
+#   schiz_shape   k             Weibull shape parameter for periodic treatment failure.
+writeLines(sprintf('Weibull shape parameter for periodic treatment failure: %s [%s;%s]', round(median(thetas_mod0$schiz_shape),1),
+                   round(quantile(thetas_mod0$schiz_shape, 0.025),1),
+                   round(quantile(thetas_mod0$schiz_shape, 0.975),1)))
+
+#   logit_EarlyL  logit q       Fixed population mixture weight of periodic versus constant-rate failure.
+writeLines(sprintf('Periodic vs. constant-rate failure (logit(q)): %s [%s;%s]', round(median(thetas_mod0$logit_EarlyL),2),
+                   round(quantile(thetas_mod0$logit_EarlyL, 0.025),2),
+                   round(quantile(thetas_mod0$logit_EarlyL, 0.975),2)))
+
+#   inv_logit(logit_EarlyL)     q       Fixed population mixture weight of periodic vs. constant-rate failures.
+writeLines(sprintf('Periodic vs. constant-rate failure (q): %s [%s;%s]', round(median(inv_logit(thetas_mod0$logit_EarlyL)),2),
+                   round(quantile((inv_logit(thetas_mod0$logit_EarlyL)), 0.025),2),
+                   round(quantile((inv_logit(thetas_mod0$logit_EarlyL)), 0.975),2)))
+
+#   logit_p       logit_p       Fixed population mixture weight of treatment failures versus reinfections after treatment without PQ.
+writeLines(sprintf('Treatment failure vs. reinfection mixture weights (logit_p): %s [%s;%s]',
+                   round(median(thetas_mod0$logit_p),1), 
+                   round(quantile(thetas_mod0$logit_p, 0.025),1),
+                   round(quantile(thetas_mod0$logit_p, 0.975),1)))
+
+#   inv_logit(logit_p)          p       Fixed population mixture weight of treatment failures versus reinfections after treatment without PQ.
+writeLines(sprintf('Treatment failure vs. reinfection without PQ (p): %s [%s;%s]',
+                   round(median(inv_logit(thetas_mod0$logit_p)),2), 
+                   round(quantile((inv_logit(thetas_mod0$logit_p)), 0.025),2),
+                   round(quantile((inv_logit(thetas_mod0$logit_p)), 0.975),2)))
+
+#   PQ_effect     δ             Fixed effect of PQ treatment on the log-odds of failure (vs. reinfection). (δ is on the logit scale.)
+writeLines(sprintf('Change in log-odds of failure vs. reinfection after PQ: %s [%s;%s]',
+                   round(median(thetas_mod0$PQ_effect),1),
+                   round(quantile(thetas_mod0$PQ_effect, 0.025),1),
+                   round(quantile(thetas_mod0$PQ_effect, 0.975),1)))
+
+#   inv_logit(thetas_mod0$logit_p + thetas_mod0$PQ_effect) / inv_logit(thetas_mod0$logit_p)     
+#   Relative risk of failure after treatment with PQ vs. without PQ
+writeLines(sprintf('Relative risk of failure after treatment with PQ: %s [%s;%s]',
+                   round(median(inv_logit(thetas_mod0$logit_p + thetas_mod0$PQ_effect) / inv_logit(thetas_mod0$logit_p)),2),
+                   round(quantile(inv_logit(thetas_mod0$logit_p + thetas_mod0$PQ_effect) / inv_logit(thetas_mod0$logit_p), 0.025),2),
+                   round(quantile(inv_logit(thetas_mod0$logit_p + thetas_mod0$PQ_effect) / inv_logit(thetas_mod0$logit_p), 0.975),2)))
+
+```
+
+### Extract probabilistic information
+
+```{r}
+# For each time-to-event interval, compute:
+#   - the posterior mean probability of reinfection, periodic failure, and constant-rate failure (of all posterior draws, e.g. the mean of 1000 draws)
+#   - and the 95% credible intervals (2.5%–97.5%) - i.e. centiles
+#   - and store these values in the dat dataset for downstream use by Pv3Rs
+
+labels = extract(mod0_Fit, 'prob_labels')$prob_labels # extract the per-episode probabilities (no. of probabilities per recurrence state per episode is equal to the no. of draws)
+# N.B. labels is of the form [no. draws x t-to-e intervals x no. of recurrence states]
+
+# Reinfection
+dat$ReInfection_mean_theta = apply(labels[,,1,drop=T],2,mean) # calculate the mean probability of reinfection per episode where the denominator is one probability per posterior draw (i.e. of 1000 probabilities per episode)
+dat$ReInfection_975_theta = apply(labels[,,1,drop=T],2,quantile, 
+                                                 probs = 0.975) # calculate the 97.5th centile (= 97.5th CrI) of these probabilities
+dat$ReInfection_025_theta = apply(labels[,,1,drop=T],2,quantile, 
+                                                 probs = 0.025) # calculate the 2.5th centile (= 2.5th CrI) of these probabilities
+
+# Treatment failure
+Relapse_labels = labels[,,2,drop=T] + labels[,,3,drop=T] # total treatment failure probability per episode per draw = P(earlyL) + P(lateL)
+dat$Relapse_mean_theta = apply(Relapse_labels,2,mean)
+dat$Relapse_975_theta = apply(Relapse_labels,2,quantile, probs = 0.975)
+dat$Relapse_025_theta = apply(Relapse_labels,2,quantile, probs = 0.025)
+
+
+## Save these for use by the Pv3Rs genetic model
+Mod0_ThetaEstimates_IE_firstevent = dat
+Mod0_ThetaEstimates_IE_firstevent$episode = as.integer(Mod0_ThetaEstimates_IE_firstevent$episode)
+Mod0_ThetaEstimates_IE_firstevent$patientid = as.character(Mod0_ThetaEstimates_IE_firstevent$patientid)
+# Create Episode_Identifier (patientid, then _, then the episode number)
+Mod0_ThetaEstimates_IE_firstevent$Episode_Identifier <- 
+  paste(Mod0_ThetaEstimates_IE_firstevent$patientid, Mod0_ThetaEstimates_IE_firstevent$episode, sep = "_")
+
+# Save
+save(Mod0_ThetaEstimates_IE_firstevent, file = 'RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData')
+
+# Save
+library(haven)
+write_dta(Mod0_ThetaEstimates_IE_firstevent, "RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.dta")
+
+```
+
+# Estimate the TTE-alone % failure by treatment group with 95%CrI
+#   - take the per-episode mean P(failure) (across all 1000 posterior draws) to compute final % failure for each treatment group
+#   - for each of the 1000 posterior draws, use the given draw's P(failure) (same draw across all episodes) to compute a % failure for each treatment group for that draw
+#         - i.e. the per-draw % failure (mean P(failure)), by treatment group
+#   - take the 2.5th and 97.5th percentiles of these 1000 % failure estimates by Rx group to obtain the 95% CrI
+
+```{r}
+
+# N.B. Relapse_labels is of the form [n_draws × n_episodes]
+#   - each column: one episode
+#   - each row: the P(failure) for that one draw
+
+# Make sure the no. episodes in Relapse_labels is the same no. episodes as in our master data
+stopifnot(ncol(Relapse_labels) == nrow(dat))
+
+# Identify episodes by treatment group
+pq0_idx <- dat$PQ == 0
+pq1_idx <- dat$PQ == 1
+
+# For each draw, calculate the mean P(failure) by Rx group
+tte_draw_means <- tibble(
+  draw = seq_len(nrow(Relapse_labels)),
+  No_PQ = rowMeans(Relapse_labels[, pq0_idx, drop = FALSE]),
+  PQ    = rowMeans(Relapse_labels[, pq1_idx, drop = FALSE])
+)
+
+# Summarise the results - the point failure estimate by Rx group, and the 95%CrI around these
+IE_firstevent_tte_summary <- tibble(
+  study = "IE",
+  method = "TTE",
+  treatment_group = c("No PQ", "PQ"),
+  failure_estimate = c(
+    mean(dat$Relapse_mean_theta[pq0_idx], na.rm = TRUE),
+    mean(dat$Relapse_mean_theta[pq1_idx], na.rm = TRUE)
+  ),
+  lower_CrI_CI = c(
+    quantile(tte_draw_means$No_PQ, probs = 0.025, na.rm = TRUE),
+    quantile(tte_draw_means$PQ, probs = 0.025, na.rm = TRUE)
+  ),
+  upper_CrI_CI = c(
+    quantile(tte_draw_means$No_PQ, probs = 0.975, na.rm = TRUE),
+    quantile(tte_draw_means$PQ, probs = 0.975, na.rm = TRUE)
+  ),
+  n_failure = c(
+    sum(dat$Relapse_mean_theta[pq0_idx], na.rm = TRUE),
+    sum(dat$Relapse_mean_theta[pq1_idx], na.rm = TRUE)
+  ),
+  n_reinfection = c(
+    sum(dat$ReInfection_mean_theta[pq0_idx], na.rm = TRUE),
+    sum(dat$ReInfection_mean_theta[pq1_idx], na.rm = TRUE)
+  ),
+  threshold = NA_real_,
+  notes = NA_character_
+)
+
+# Save this tibble
+save(IE_firstevent_tte_summary, file = 'RData/TimingModel_IE/IE_firstevent_tte_summary_new3.RData')
+
+```
+
+# We also save a matrix of posterior samples
+
+```{r}
+# Takes a small posterior sampling export.
+# Takes 100 random posterior draws of the per-interval recurrence state probabilities, builds a matrix with those draws (failure, reinfection) laid out side-by-side for every interval/episode, attaches the episode identifier, and saves the result.
+
+labels = extract(mod0_Fit, 'prob_labels')$prob_labels
+K_samples = min(100, dim(labels)[1]) # take at most 100 draws "min(100" from the no. of draws available "dim(labels)[1]"
+
+set.seed(123) # make sampling reproducible
+random_ind = sample(1:dim(labels)[1], K_samples) # Samples K_samples indices from 1:n_draws uniformly at random (without replacement by default)
+
+# Create matrix with rows = time intervals, columns = K samples per group: L (failure), I (reinfection)
+Relapse_labels = labels[random_ind,,2,drop=T] + labels[random_ind,,3,drop=T] # Adds the periodic and constant-rate failure probabilities to get total failure probability per draw per time interval
+L_block <- t(Relapse_labels)                          # intervals x K_samples (containing failure probabilities)
+I_block <- t(labels[random_ind,,1, drop = TRUE])      # intervals x K_samples (containing reinfection probabilities)
+
+Post_samples_matrix <- data.frame(cbind(L_block, I_block))
+
+# each row in the matrix is a time-to-rec interval
+# create unique column names - end up with these columns per time interval: L_1..L_K, I_1..I_K
+colnames(Post_samples_matrix) <- c(
+  paste0('L_', seq_len(K_samples)),
+  paste0('I_', seq_len(K_samples))
+)
+
+# Create Episode_Identifier (patientid, then _, then the episode number)
+Post_samples_matrix$Episode_Identifier <- paste(dat$patientid,
+                                                as.integer(dat$episode),
+                                                sep = '_')
+
+# Save
+save(Post_samples_matrix, file = 'RData/TimingModel_IE/MOD0_Posterior_samples_IE_firstevent_new3.RData')
+
+```
+
+# Rough calculations to sanity-check
+
+```{r, echo=FALSE}
+# Compute crude follow-up time, count observed recurrences, and report rough episodes-per-year rates by PQ group to sanity-check that the model outputs align with basic epidemiological expectations.
+
+# Follow up time in PQ and no PQ individuals - based on time to first event
+FU_pmq = sum(dat$Time_to_event[dat$PQ==1])/365
+FU_Nopmq = sum(dat$Time_to_event[dat$PQ==0])/365
+
+NumEps_pmq = sum(dat$PQ==1 & dat$Censored==0)
+NumEps_Nopmq = sum(dat$PQ==0 & dat$Censored==0)
+
+# We sum over the observed recurrences
+indnoPQ = which(Mod0_ThetaEstimates_IE_firstevent$PQ==0 & Mod0_ThetaEstimates_IE_firstevent$Censored==0) # i.e. which posterior median probabilities of failure and reinfection per recurrence are in the no PQ group
+indPQ = which(Mod0_ThetaEstimates_IE_firstevent$PQ==1 & Mod0_ThetaEstimates_IE_firstevent$Censored==0)
+
+writeLines(paste('No radical cure: episodes per year: ',round(NumEps_Nopmq/FU_Nopmq,2)))
+writeLines(paste('Radical cure: episodes per year: ',round(NumEps_pmq/FU_pmq,2)))
+writeLines(sprintf('No PQ patients had a total follow-up of %s years and %s observed recurrences',round(FU_Nopmq), length(indnoPQ)))
+writeLines(sprintf('PQ patients had a total follow-up of %s years and %s observed recurrences',round(FU_pmq), length(indPQ)))
+
+```
+
+We look at weighted averages of failures and reinfections.
+We pick 500 random draws from the posterior to calculate credible intervals.
+
+```{r,echo=FALSE}
+labels = extract(mod0_Fit, 'prob_labels')$prob_labels # labels is an array of posterior draws: draw × episode × state (state 1 = reinfection, 2 = periodic failure, 3 = constant-rate failure).
+
+# Prepare storage for K Monte Carlo replicates (draws) and four columns: NoPQ_L, NoPQ_I, PQ_L, PQ_I (L = failure, I = reinfection).
+K = 500
+set.seed(123)
+res_estimates = as.data.frame(array(dim = c(K, 4)))
+colnames(res_estimates) = c('NoPQ_L','NoPQ_I',
+                            'PQ_L','PQ_I') 
+Nsamples = length(thetas_mod0$lambda) # The total no. of posterior draws available, e.g. 1000
+
+# For each of K iterations, pick one posterior draw j at random (with replacement).
+# For that draw j compute:
+#   - NoPQ_L[i]: the mean [P(earlyL)+P(lateL)] across observed no-PQ episodes for draw j. In other words, the expected proportion of recurrences that are failures in the no-PQ group. (Consider one draw, and all t-to-rec episodes in the no PQ arm.)
+#   - NoPQ_I[i]: the mean P(reinfection) across observed no-PQ episodes for draw j. In other words, the expected proportion of recurrences that are reinfections in the no-PQ group.
+# Similarly for PQ_L[i] and PQ_I[i] across PQ episodes. 
+# So each row of res_estimates is one draw's estimate of the % of recurrences that are failures or reinfections.
+for(i in 1:K){
+  j = sample(1:Nsamples,1)
+  res_estimates$NoPQ_L[i] = sum(labels[j,indnoPQ,2]+labels[j,indnoPQ,3])/length(indnoPQ)
+  res_estimates$NoPQ_I[i] = sum(labels[j,indnoPQ,1])/length(indnoPQ)
+  
+  res_estimates$PQ_L[i] = sum(labels[j,indPQ,2]+labels[j,indPQ,3])/length(indPQ)
+  res_estimates$PQ_I[i] = sum(labels[j,indPQ,1])/length(indPQ)
+}
+
+```
+
+The labels on the observed recurrences along with 95% credible intervals:
+
+```{r MeanEstimates, echo=FALSE}
+
+# Compute the mean() and quantile(..., probs = c(0.025,0.975)) across the K stored values to get point mean estimates and 95% credible intervals.
+# I.e. compute the mean, 2.5th centile, and 97.5th centile of the 500 estimates of the mean % failures and mean % reinfections in the no PQ and PQ groups.
+
+#************ No PQ **************
+writeLines(paste('Failures are approximately ',
+                 round(100*mean(res_estimates$NoPQ_L),1),'(', 
+                 round(100*quantile(res_estimates$NoPQ_L, probs = 0.025),1),'-',
+                 round(100*quantile(res_estimates$NoPQ_L, probs = 0.975),1),')',
+                 '% of first recurrences after treatment without PQ'))
+writeLines(paste('Reinfections are approximately ',
+                 round(100*mean(res_estimates$NoPQ_I),1),'(', 
+                 round(100*quantile(res_estimates$NoPQ_I, probs = 0.025),1),'-',
+                 round(100*quantile(res_estimates$NoPQ_I, probs = 0.975),1),')',
+                 '% of first recurrences after treatment without PQ'))
+writeLines('\n')
+
+#******** PQ ***************
+writeLines(paste('Failures are approximately ',
+                 round(100*mean(res_estimates$PQ_L),1),'(', 
+                 round(100*quantile(res_estimates$PQ_L, probs = 0.025),1),'-',
+                 round(100*quantile(res_estimates$PQ_L, probs = 0.975),1),')',
+                 '% of first recurrences after treatment with PQ'))
+writeLines(paste('Reinfections are approximately ',
+                 round(100*mean(res_estimates$PQ_I),1),'(', 
+                 round(100*quantile(res_estimates$PQ_I, probs = 0.025),1),'-',
+                 round(100*quantile(res_estimates$PQ_I, probs = 0.975),1),')',
+                 '% of first recurrences after treatment with PQ'))
+```
+
+# Calculate the mean P(treatment failure) among first recurrences for (i) pts treated without PQ (ii) pts treated with PQ
+
+```{r}
+
+# Calculate the number of patients, number of observed first recurrences, and mean probability of treatment failure for each treatment group.
+
+# Without PQ
+n_noPQ <- sum(Mod0_ThetaEstimates_IE_firstevent$PQ == 0)
+n_rec_noPQ <- sum(Mod0_ThetaEstimates_IE_firstevent$PQ == 0 &
+                    Mod0_ThetaEstimates_IE_firstevent$Censored == 0)
+
+mean_Pfailure_noPQ <- mean(
+  Mod0_ThetaEstimates_IE_firstevent$Relapse_mean_theta[
+    Mod0_ThetaEstimates_IE_firstevent$PQ == 0 &
+    Mod0_ThetaEstimates_IE_firstevent$Censored == 0
+  ],
+  na.rm = TRUE
+)
+
+# With PQ
+n_PQ <- sum(Mod0_ThetaEstimates_IE_firstevent$PQ == 1)
+n_rec_PQ <- sum(Mod0_ThetaEstimates_IE_firstevent$PQ == 1 &
+                  Mod0_ThetaEstimates_IE_firstevent$Censored == 0)
+
+mean_Pfailure_PQ <- mean(
+  Mod0_ThetaEstimates_IE_firstevent$Relapse_mean_theta[
+    Mod0_ThetaEstimates_IE_firstevent$PQ == 1 &
+    Mod0_ThetaEstimates_IE_firstevent$Censored == 0
+  ],
+  na.rm = TRUE
+)
+
+# Print results
+writeLines(
+  sprintf(
+    "Of %s patients treated without PQ, there were %s first recurrences.
+The TTE model estimates that %.2f%% of these first recurrences were treatment failures.
+
+Of %s patients treated with PQ, there were %s first recurrences.
+The TTE model estimates that %.2f%% of these first recurrences were treatment failures.",
+
+    n_noPQ,
+    n_rec_noPQ,
+    mean_Pfailure_noPQ * 100,
+
+    n_PQ,
+    n_rec_PQ,
+    mean_Pfailure_PQ * 100
+  )
+)
+
+```
+
+# Posterior predictive check
+# - compare observed no. of first recurrences with no. predicted by the fitted model in each treatment group
+
+- for each posterior draw, simulate a hypothetical trial using the fitted model parameters
+- preserve the actual follow-up time for each patient, so that simulated first recurrences occurring after end of f-up aren't counted
+
+Overall, for each treatment group (No PQ or PQ):
+- One posterior draw: Gives a joint set of values for all seven model parameters
+- Simulate one first recurrence time per patient: Choose reinfection, periodic failure, or constant-rate failure, then simulate the event time
+- Apply each patient's follow-up limit: Count simulated events occurring before the end of follow-up
+- Repeat this for all 1000 posterior draws: Gives a posterior predictive distribution of the number of first recurrences in each treatment group
+
+```{r}
+
+# ============================================================
+# Posterior predictive check:
+# Number of first recurrences in IE, by PQ treatment group
+# ============================================================
+
+# Extract posterior parameter draws
+thetas_ppc <- rstan::extract(mod0_Fit)
+
+# Number of posterior draws
+n_draws <- length(thetas_ppc$lambda)
+
+# Observed first recurrence counts
+obs_noPQ <- sum(dat$PQ == 0 & dat$Censored == 0)
+obs_PQ   <- sum(dat$PQ == 1 & dat$Censored == 0)
+
+# Patient treatment group and follow-up window
+PQ_status <- dat$PQ
+FU_limit  <- dat$FU_time
+
+# Check data
+stopifnot(
+  nrow(dat) == length(unique(dat$patientid)),
+  all(PQ_status %in% c(0, 1)),
+  all(is.finite(FU_limit)),
+  all(FU_limit >= 0),
+  all(dat$Censored %in% c(0, 1)),
+  all(dat$Time_to_event[dat$Censored == 0] <=
+        FU_limit[dat$Censored == 0])
+)
+
+# Store simulated recurrence counts
+sim_noPQ <- numeric(n_draws)
+sim_PQ   <- numeric(n_draws)
+
+set.seed(123)
+
+# Loop over posterior draws
+for (j in seq_len(n_draws)) {
+
+  # Posterior parameter values from the same draw
+  p_relapse <- plogis(
+    thetas_ppc$logit_p[j] +
+      PQ_status * thetas_ppc$PQ_effect[j]
+  )
+
+  p_early <- plogis(thetas_ppc$logit_EarlyL[j])
+
+  # Assign each patient a recurrence type - assignment is weighted according to p (affected by delta if PQ) and q
+  # 1 = reinfection
+  # 2 = periodic failure
+  # 3 = constant-rate failure
+
+  u <- runif(nrow(dat))
+
+  recurrence_type <- ifelse(
+    u < (1 - p_relapse),
+    1,
+    ifelse(
+      u < (1 - p_relapse) + p_relapse * p_early,
+      2,
+      3
+    )
+  )
+
+  # Simulate first recurrence times
+  simulated_times <- numeric(nrow(dat))
+
+  # Reinfection
+  idx <- recurrence_type == 1
+  simulated_times[idx] <- rexp(
+    sum(idx),
+    rate = thetas_ppc$lambda[j]
+  )
+
+  # Periodic failure
+  idx <- recurrence_type == 2
+  simulated_times[idx] <- rweibull(
+    sum(idx),
+    shape = thetas_ppc$schiz_shape[j],
+    scale = thetas_ppc$schiz_scale[j]
+  )
+
+  # Constant-rate failure
+  idx <- recurrence_type == 3
+  simulated_times[idx] <- rexp(
+    sum(idx),
+    rate = thetas_ppc$gamma[j]
+  )
+
+  # Count first recurrences within follow-up
+  simulated_recurrence <- simulated_times <= FU_limit
+
+  sim_noPQ[j] <- sum(
+    simulated_recurrence[PQ_status == 0]
+  )
+
+  sim_PQ[j] <- sum(
+    simulated_recurrence[PQ_status == 1]
+  )
+}
+
+# ============================================================
+# Summarise results
+# ============================================================
+
+ppc_summary <- data.frame(
+  Treatment = c("No PQ", "PQ"),
+  Observed = c(obs_noPQ, obs_PQ),
+  Predicted_mean = c(mean(sim_noPQ), mean(sim_PQ)),
+  Predicted_025 = c(
+    quantile(sim_noPQ, 0.025),
+    quantile(sim_PQ, 0.025)
+  ),
+  Predicted_975 = c(
+    quantile(sim_noPQ, 0.975),
+    quantile(sim_PQ, 0.975)
+  )
+)
+
+print(ppc_summary)
+
+# ============================================================
+# Write summary statements
+# ============================================================
+
+writeLines(
+  sprintf(
+    paste0(
+      "Without PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f).\n\n",
+      "With PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f)."
+    ),
+
+    obs_noPQ,
+    mean(sim_noPQ),
+    quantile(sim_noPQ, 0.025),
+    quantile(sim_noPQ, 0.975),
+
+    obs_PQ,
+    mean(sim_PQ),
+    quantile(sim_PQ, 0.025),
+    quantile(sim_PQ, 0.975)
+  )
+)
+
+```
+
+# Plot the posterior predictive distributions
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# Prepare posterior predictive data for plotting
+ppc_plot_data <- tibble(
+  Draw = seq_along(sim_noPQ),
+  `No PQ` = sim_noPQ,
+  `PQ` = sim_PQ
+) %>%
+  pivot_longer(
+    cols = c(`No PQ`, `PQ`),
+    names_to = "Treatment",
+    values_to = "Simulated_recurrences"
+  ) %>%
+  mutate(Treatment = factor(Treatment, levels = c("No PQ", "PQ")))
+
+# Observed recurrence counts
+ppc_observed <- tibble(
+  Treatment = factor(c("No PQ", "PQ"), levels = c("No PQ", "PQ")),
+  Observed = c(obs_noPQ, obs_PQ)
+)
+
+# Plot posterior predictive distributions
+IE_PPC_recurrences <- ggplot(
+  ppc_plot_data,
+  aes(x = Simulated_recurrences)
+) +
+  geom_histogram(
+    bins = 30,
+    fill = "grey80",
+    colour = "white",
+    alpha = 0.8
+  ) +
+  geom_vline(
+    data = ppc_observed,
+    aes(xintercept = Observed, colour = "Observed"),
+    linewidth = 1.2
+  ) +
+  facet_wrap(~ Treatment, scales = "free_x", nrow = 1) +
+  scale_colour_manual(
+    name = NULL,
+    values = c("Observed" = "red")
+  ) +
+  labs(
+    #title = "Posterior predictive check: IE",
+    #subtitle = "Observed versus model-predicted numbers of first recurrences",
+    x = "Number of first recurrences",
+    y = "Frequency across posterior predictive simulations"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    #plot.title = element_text(face = "bold", size = 15),
+    #plot.subtitle = element_text(size = 11),
+    strip.text = element_text(face = "bold", size = 12),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(size = 11),
+    panel.spacing = unit(1.5, "lines")
+  )
+
+# Display plot
+IE_PPC_recurrences
+
+# Save
+#ggsave("Figures/Saved figures as PNG files/IE_TTE_PPC_first_recs_new3.png", plot = IE_PPC_recurrences, width = 10, height = 6, dpi = 300, bg = "white")
+
+```

@@ -1,0 +1,2457 @@
+---
+title: "CIR_Analysis_OPRA_IE_firstevent_bootstrap"
+author: "Emily Groves"
+date: "2026-06-17"
+output: html_document
+---
+
+
+### Pool the cumulative incidence risk of P. vivax recurrence vs. treatment failure from the OPRA and IMPROV Ethiopia time-to-first event analyses and plot on a single figure - keep the No PQ treatment groups for each trial separate
+###   - for weighted KM analysis where the primary endpoint is P(failure), generates the 95%CI using bootstrap resampling of pts with replacement 
+###   - N.B. when we create the different datasets during the boostrapping process, we only shuffle which patients we include - each patient and each day0-rec1 pair remains linked with their outputs (TTE, PAFs, Pv3Rs, TTE-Pv3Rs) generated during analysis of the actual original dataset
+
+
+### Overview of the workflow:
+- Load packages and data, then create the pooled working dataset with a study column preserved.
+- Define the analysis groups so we have four groups in total:
+OPRA No primaquine, OPRA Low-dose primaquine, IE No primaquine, IE High-dose primaquine.
+- For the standard, unweighted part:
+    - fit the Kaplan-Meier recurrence curves separately by analysis group
+    - tidy the results
+    - convert survival to CIR
+    - add the 95% CI polygons
+- For the weighted part:
+    - build the weighted patient-level dataset separately by study and treatment group
+    - calculate the weighted CIR curves
+    - derive the bootstrap 95% CIs by resampling patients within each study-treatment group 200 times
+    - summarise the bootstrap curves into pointwise 2.5th and 97.5th percentiles (but keep the main curve as the one generated from the original data)
+    - Combine the weighted and unweighted CIR outputs into one plotting dataset.
+- Build the 8-curve figure:
+    - 4 unweighted recurrence curves
+    - 4 weighted treatment-failure curves
+    - each with their own 95% CI band
+- Build the risk table beneath the plot.
+- Combine the plot and risk table.
+- Extract the 360-day CIR values and print the summary sentences.
+- Estimate the hazard ratios and p values for reinfection-unadjusted and reinfection-adjusted analyses comparing treatment groups within each trial.
+
+
+# Preparation
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+
+
+# Load the relevant data
+#   - Load the final patient-level Kaplan-Meier survival analysis data for each study (OPRA and IE)
+load("../RData/CIR_analysis/OPRA_KM_analysis_for_pooling.RData")
+load("../RData/CIR_analysis/IE_sitePAFs_KM_analysis_for_pooling.RData")
+
+# Append the two datasets
+OPRA_IE_sitePAFs_KM_analysis_pooled <- bind_rows(
+  OPRA_KM_analysis_for_pooling,
+  IE_sitePAFs_KM_analysis_for_pooling
+)
+
+# Check study and treatment arm groups are correct
+table(OPRA_IE_sitePAFs_KM_analysis_pooled$study, OPRA_IE_sitePAFs_KM_analysis_pooled$PQ)
+
+# Define analysis groups:
+#   - OPRA no PQ
+#   - OPRA low-dose PQ
+#   - IE no PQ
+#   - IE high-dose PQ
+OPRA_IE_sitePAFs_KM_analysis_pooled <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+  analysis_group = case_when(
+    study == "OPRA" & PQ == "No primaquine" ~ "OPRA - No primaquine",
+    study == "OPRA" & PQ == "Low-dose primaquine" ~ "OPRA - Low-dose primaquine",
+    study == "IE"   & PQ == "No primaquine" ~ "IE - No primaquine",
+    study == "IE"   & PQ == "High-dose primaquine" ~ "IE - High-dose primaquine",
+    TRUE ~ NA_character_
+    )
+  )
+
+# Check analysis groupings are correct
+table(OPRA_IE_sitePAFs_KM_analysis_pooled$analysis_group, useNA = "ifany")
+
+```
+
+# Prepare a dataset for weighted K-M analysis to compute the CIR of treatment failure by 12mths per study-specific treatment group
+
+```{r}
+
+# Determine Rx group sizes
+N_by_group <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  count(analysis_group, name = "N")
+
+
+# Weighted K-M analysis - weight each first Pv recurrence by its P(failure)
+#   - patients remain as whole integer counts
+#   - we censor at the time of loss to follow-up or at a Pf recurrence if this is the first event
+OPRA_IE_sitePAFs_KM_weighted <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(
+    event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+  ) %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    Pv_failure   = sum(event_wt, na.rm = TRUE),
+    Events_count = sum(Censored == 0, na.rm = TRUE),
+    Censored     = sum(Censored == 1, na.rm = TRUE),
+    .groups      = "drop"
+  ) %>%
+  left_join(N_by_group, by = "analysis_group") %>%
+  group_by(analysis_group) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  mutate(
+    Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+    Begin_Total = N - Exit_prior,
+    Pr_Pv_failure = Pv_failure / Begin_Total,
+    Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+    Survival = cumprod(replace_na(Pr_no_Pv_failure, 1))
+  ) %>%
+  ungroup()
+
+
+# Add baseline rows (for day 0 per treatment/analysis group)
+baseline_rows <- N_by_group %>%
+  mutate(
+    dayofobs = 0,
+    Pv_failure = 0,
+    Censored = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    Exit_prior = 0
+  )
+
+OPRA_IE_sitePAFs_KM_weighted <- bind_rows(baseline_rows, OPRA_IE_sitePAFs_KM_weighted) %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Perform standard K-M analysis to compute the CIR of recurrence by 12mths per study-specific treatment group
+
+```{r}
+
+# Now fit the unweighted Kaplan-Meier survival curve, where we treat first Pv recs as whole events
+km_unweighted_pooled <- survfit(
+  Surv(dayofobs, event) ~ analysis_group,
+  data = OPRA_IE_sitePAFs_KM_analysis_pooled
+)
+
+# Save the raw output of the unweighted K-M analysis
+save(km_unweighted_pooled,
+     file = "../RData/CIR_analysis/KM_360_unweighted_survival_output_raw.RData")
+
+# Tidy the output of the unweighted K-M analysis
+km_unweighted_pooled_df <- broom::tidy(km_unweighted_pooled) %>%
+  mutate(
+    analysis_group = gsub("analysis_group=", "", strata)
+  ) %>%
+  rename(
+    dayofobs = time,
+    Survival = estimate,
+    lower = conf.low,
+    upper = conf.high
+  )
+
+# Check analysis groups are correct
+table(km_unweighted_pooled_df$analysis_group)
+
+# Save the output of the unweighted K-M analysis
+save(km_unweighted_pooled_df,
+     file = "../RData/CIR_analysis/KM_360_unweighted_survival_output.RData")
+
+```
+
+# Generate boostrap 95%CI for the weighted curves
+#   - N.B. do bootstrap resampling of patients with replacement within each study-specific treatment group such that the no. of patients in each study-specific treatment group remains the same
+
+```{r}
+
+# Create 200 bootstrap weighted CIR curves, resampling patients within each study-treatment group and recalculating the weighted curve each time
+
+# Helper: calculate weighted CIR for one dataset
+calc_weighted_cir <- function(dat) {
+  N <- nrow(dat) # because a single patient can appear more than once with bootstrap resampling with replacement
+
+  weighted <- dat %>%
+    mutate(
+      event_wt = if_else(Censored == 0, coalesce(final_prob_failure, 0), 0)
+    ) %>%
+    group_by(analysis_group, dayofobs) %>%
+    summarise(
+      Pv_failure   = sum(event_wt, na.rm = TRUE),
+      Events_count = sum(Censored == 0, na.rm = TRUE),
+      Censored     = sum(Censored == 1, na.rm = TRUE),
+      .groups      = "drop"
+    ) %>%
+    arrange(dayofobs) %>%
+    mutate(
+      Exit_prior = lag(cumsum(Events_count + Censored), default = 0),
+      Begin_Total = N - Exit_prior,
+      Pr_Pv_failure = Pv_failure / Begin_Total,
+      Pr_no_Pv_failure = 1 - Pr_Pv_failure,
+      Survival = cumprod(replace_na(Pr_no_Pv_failure, 1)),
+      CIR = 1 - Survival
+    )
+
+  baseline <- tibble(
+    analysis_group = unique(dat$analysis_group),
+    dayofobs = 0,
+    Pv_failure = 0,
+    Events_count = 0,
+    Censored = 0,
+    N = N,
+    Exit_prior = 0,
+    Begin_Total = N,
+    Pr_Pv_failure = 0,
+    Pr_no_Pv_failure = 1,
+    Survival = 1,
+    CIR = 0
+  )
+
+  bind_rows(baseline, weighted) %>%
+    arrange(dayofobs)
+}
+
+
+# Bootstrap resampling within each analysis group
+bootstrap_weighted_cir <- function(dat, B = 200) {
+  patient_ids <- unique(dat$patientid)
+
+  purrr::map_dfr(seq_len(B), function(b) {
+    sampled_ids <- sample(patient_ids, size = length(patient_ids), replace = TRUE)
+
+    boot_dat <- purrr::map_dfr(sampled_ids, function(id) {
+      dat %>% filter(patientid == id)
+    })
+
+    calc_weighted_cir(boot_dat) %>%
+      mutate(bootstrap = b)
+  })
+}
+
+
+# Run the bootstrap separately within each study-specific analysis group
+set.seed(123)
+tic()
+weighted_bootstrap_curves <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(~ bootstrap_weighted_cir(.x, B = 200))
+toc() # ~2mins
+
+
+# Create a common set of time points from the original weighted curve
+weighted_time_grid <- OPRA_IE_sitePAFs_KM_weighted %>%
+  distinct(analysis_group, dayofobs) %>%
+  group_by(analysis_group) %>%
+  summarise(time_points = list(sort(unique(dayofobs))), .groups = "drop")
+
+
+# Fill each bootstrap replicate onto the common time grid
+weighted_bootstrap_curves_filled <- weighted_bootstrap_curves %>%
+  left_join(weighted_time_grid, by = "analysis_group") %>%
+  group_by(analysis_group, bootstrap) %>%
+  tidyr::complete(dayofobs = unlist(time_points)) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  tidyr::fill(CIR, .direction = "down") %>%
+  ungroup()
+
+
+# Save the bootstrap replicates
+save(weighted_bootstrap_curves_filled,
+     file = "../RData/CIR_analysis/CIR_360_weighted_bootstrap_replicates.RData")
+
+
+# Summarise bootstrap curves into pointwise 95% CIs
+weighted_bootstrap_ci <- weighted_bootstrap_curves_filled %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    lower_CIR = quantile(CIR, 0.025, na.rm = TRUE),
+    upper_CIR = quantile(CIR, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Build the final weighted CIR dataset (risk of Pv treatment failure)
+#   - keep the main curve as the one computed using the original data
+#   - use the bootstrap 2.5th and 97.5th percentiles to construct the 95%CI
+
+```{r}
+
+# Weighted (Pv treatment failure) - point estimates from original dataset
+km_weighted_pooled_cir <- OPRA_IE_sitePAFs_KM_weighted %>%
+  mutate(
+    CIR = 1 - Survival
+  ) %>%
+  select(analysis_group, dayofobs, CIR)
+
+
+# Join weighted CIR with bootstrap 95% CI
+km_weighted_pooled_cir <- km_weighted_pooled_cir %>%
+  left_join(
+    weighted_bootstrap_ci,
+    by = c("analysis_group", "dayofobs")
+  )
+
+
+# Save the CIR point estimates at day 360 with their 95%CI
+save(km_weighted_pooled_cir,
+     file = "../RData/CIR_analysis/OPRA_IEsitePAFs_km_weighted_360_cir_95CI.RData")
+
+
+# Check weighted CIR dataset
+glimpse(km_weighted_pooled_cir)
+
+
+# Check for missing confidence limits
+km_weighted_pooled_cir %>%
+  summarise(
+    n_missing_lower = sum(is.na(lower_CIR)),
+    n_missing_upper = sum(is.na(upper_CIR))
+  ) # none missing
+
+
+# Build CIR plot data for the weighted analysis
+km_weighted_cir_plot <- km_weighted_pooled_cir %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Build the final unweighted CIR dataset (risk of Pv recurrence)
+
+```{r}
+
+# Unweighted (Pv recurrence)
+km_unweighted_pooled_cir <- km_unweighted_pooled_df %>%
+  mutate(
+    CIR = 1 - Survival,
+    lower_CIR = 1 - upper,
+    upper_CIR = 1 - lower
+  ) %>%
+  select(analysis_group, dayofobs, CIR, lower_CIR, upper_CIR)
+
+
+# Add baseline rows (day 0) to the unweighted CIR dataset
+baseline_unweighted <- km_unweighted_pooled_cir %>%
+  distinct(analysis_group) %>%
+  mutate(
+    dayofobs = 0,
+    CIR = 0,
+    lower_CIR = 0,
+    upper_CIR = 0
+  )
+
+km_unweighted_cir_plot <- bind_rows(
+  baseline_unweighted,
+  km_unweighted_pooled_cir
+) %>%
+  arrange(analysis_group, dayofobs)
+
+```
+
+# Build the 95%CI band polygons for the 2 CIR plotting datasets (weighted and unweighted)
+
+```{r}
+
+# Define the function for making the 95%CI polygons on the plot
+make_step_band_cir <- function(dat) {
+  dat <- dat %>% arrange(dayofobs)
+
+  dat <- dat %>%
+    mutate(next_time = lead(dayofobs)) %>%
+    filter(!is.na(next_time))
+
+  polys <- lapply(seq_len(nrow(dat)), function(i) {
+    data.frame(
+      analysis_group = dat$analysis_group[i],
+      interval_id = i,
+      x = c(dat$dayofobs[i], dat$next_time[i], dat$next_time[i], dat$dayofobs[i]),
+      y = c(dat$lower_CIR[i], dat$lower_CIR[i], dat$upper_CIR[i], dat$upper_CIR[i])
+    )
+  })
+
+  bind_rows(polys)
+}
+
+band_unweighted_cir <- km_unweighted_cir_plot %>%
+  group_split(analysis_group) %>%
+  lapply(make_step_band_cir) %>%
+  bind_rows() %>%
+  mutate(method = "Unweighted")
+
+band_weighted_cir <- km_weighted_cir_plot %>%
+  group_split(analysis_group) %>%
+  lapply(make_step_band_cir) %>%
+  bind_rows() %>%
+  mutate(method = "Weighted")
+
+all_bands_cir <- bind_rows(band_weighted_cir, band_unweighted_cir)
+
+```
+
+# Add the legend labels to the weighted and unweighted CIR plotting data and the 95%CI polygon band data
+
+```{r}
+
+# Add legend_key column to each CIR plotting dataset and to the band data
+km_weighted_cir_plot <- km_weighted_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (weighted)"))
+
+km_unweighted_cir_plot <- km_unweighted_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (unweighted)"))
+
+all_bands_cir <- all_bands_cir %>%
+  mutate(legend_key = paste0(analysis_group, " (", method, ")"))
+
+```
+
+# Build the CIR of recurrence / treatment failure plot - time horizon = 360 days
+
+```{r}
+
+# Order legend entries
+legend_order <- c(
+  "OPRA - No primaquine (unweighted)",
+  "OPRA - No primaquine (weighted)",
+  "OPRA - Low-dose primaquine (unweighted)",
+  "OPRA - Low-dose primaquine (weighted)",
+  "IE - No primaquine (unweighted)",
+  "IE - No primaquine (weighted)",
+  "IE - High-dose primaquine (unweighted)",
+  "IE - High-dose primaquine (weighted)"
+)
+
+
+# Now build the CIR plot
+OPRA_IE_cir_plot <- ggplot() +
+  geom_polygon(
+    data = all_bands_cir,
+    aes(
+      x = x, y = y,
+      group = interaction(legend_key, interval_id),
+      fill = analysis_group,
+      alpha = method
+    ),
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  geom_step(
+    data = km_weighted_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  geom_step(
+    data = km_unweighted_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(values = c(
+    "OPRA - No primaquine (weighted)" = "#C44E52",
+    "OPRA - No primaquine (unweighted)" = "#C44E52",
+    "OPRA - Low-dose primaquine (weighted)" = "#0072B2",
+    "OPRA - Low-dose primaquine (unweighted)" = "#0072B2",
+    "IE - No primaquine (weighted)" = "#D55E00",
+    "IE - No primaquine (unweighted)" = "#D55E00",
+    "IE - High-dose primaquine (weighted)" = "#006D5B",
+    "IE - High-dose primaquine (unweighted)" = "#006D5B"
+  ),
+  breaks = legend_order) +
+  scale_linetype_manual(values = c(
+    "OPRA - No primaquine (weighted)" = "solid",
+    "OPRA - No primaquine (unweighted)" = "dashed",
+    "OPRA - Low-dose primaquine (weighted)" = "solid",
+    "OPRA - Low-dose primaquine (unweighted)" = "dashed",
+    "IE - No primaquine (weighted)" = "solid",
+    "IE - No primaquine (unweighted)" = "dashed",
+    "IE - High-dose primaquine (weighted)" = "solid",
+    "IE - High-dose primaquine (unweighted)" = "dashed"
+  ),
+  breaks = legend_order) +
+  scale_fill_manual(values = c(
+    "OPRA - No primaquine" = "#C44E52",
+    "OPRA - Low-dose primaquine" = "#0072B2",
+    "IE - No primaquine" = "#D55E00",
+    "IE - High-dose primaquine" = "#006D5B"
+  ), guide = "none") +
+  scale_alpha_manual(values = c(
+    "Weighted" = 0.25,
+    "Unweighted" = 0.08
+  )) +
+  scale_x_continuous(breaks = seq(0, 360, by = 30), limits = c(0, 360)) +
+  scale_y_continuous(breaks = seq(0, 0.7, by = 0.1)) +
+  coord_cartesian(ylim = c(0, 0.75)) +
+  labs(
+    title = expression("Cumulative incidence risk of " * italic("P. vivax") * " recurrence versus treatment failure"),
+    x = "Time since enrolment (days)",
+    y = "Cumulative incidence risk of recurrence (unweighted)\nor treatment failure (weighted)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(
+      size = 14,
+      margin = margin(r = 5)
+    ),
+    axis.text = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+OPRA_IE_cir_plot
+
+```
+
+# Build a patients-at-risk table and combine it with the CIR plot to make the final plot
+
+```{r}
+
+# Replace any missing events counts on day0 with 0 (because no one had a recurrence on day0)
+OPRA_IE_sitePAFs_KM_weighted <- OPRA_IE_sitePAFs_KM_weighted %>%
+  mutate(
+    Events_count = if_else(
+      dayofobs == 0 & is.na(Events_count),
+      0L,
+      Events_count
+    )
+  )
+
+
+# Make a patients-at-risk table
+time_points <- seq(0, 360, by = 30)
+
+risk_table <- OPRA_IE_sitePAFs_KM_weighted %>%
+  group_by(analysis_group) %>%
+  group_modify(~ {
+    tibble(
+      dayofobs = time_points,
+      Begin_Total = sapply(
+        time_points,
+        function(t) {
+          sum(
+            (.x$dayofobs >= t) *
+              (.x$Events_count + .x$Censored)
+          )
+        }
+      )
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    analysis_group = factor(
+      analysis_group,
+      levels = rev(c(
+        "OPRA - No primaquine",
+        "IE - No primaquine",
+        "OPRA - Low-dose primaquine",
+        "IE - High-dose primaquine"
+      ))
+    )
+  )
+
+risk_table
+
+
+# Make risk table for plotting
+risk_plot <- ggplot(
+  risk_table,
+  aes(x = dayofobs, y = analysis_group, label = round(Begin_Total))
+) +
+  geom_text(size = 4) +
+  scale_x_continuous(breaks = time_points, labels = NULL) +
+  labs(x = NULL, y = NULL, title = "Number of patients at risk") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.text.y = element_text(size = 12),
+    axis.title.y = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+risk_plot
+
+
+# Combine the risk table with the plot
+OPRA_IE_cir_bootstrap_plot_with_risk <- OPRA_IE_cir_plot / risk_plot +
+  plot_layout(heights = c(4, 1))
+
+OPRA_IE_cir_bootstrap_plot_with_risk
+
+# Save plot
+#ggsave("../Outputs/OPRA_IE_CIR_bootstrap_weighted_unweighted.png", plot = OPRA_IE_cir_bootstrap_plot_with_risk, width = 18, height = 12, dpi = 300, bg = "white")
+
+```
+
+# Extract the CIR of recurrence and CIR of treatment failure at 360 days for each analysis group
+
+```{r}
+
+### CIR at 360 days
+
+# Helper function to extract closest time point to 360 days
+get_cir_360 <- function(df) {
+  df %>%
+    group_by(analysis_group) %>%
+    slice_min(abs(dayofobs - 360), n = 1) %>%
+    ungroup()
+}
+
+# Extract values
+unw_360 <- get_cir_360(km_unweighted_pooled_cir)
+wt_360  <- get_cir_360(km_weighted_pooled_cir)
+
+# Function to format percentage
+fmt <- function(x) sprintf("%.1f", 100 * x)
+
+# Print statements
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax recurrence was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in OPRA.\n",
+  fmt(unw_360$CIR[unw_360$analysis_group == "OPRA - No primaquine"]),
+  fmt(unw_360$lower_CIR[unw_360$analysis_group == "OPRA - No primaquine"]),
+  fmt(unw_360$upper_CIR[unw_360$analysis_group == "OPRA - No primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax recurrence was %s%% (95%%CI %s–%s) at 360 days after treatment with low-dose PQ in OPRA.\n",
+  fmt(unw_360$CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(unw_360$lower_CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(unw_360$upper_CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax recurrence was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in IE.\n",
+  fmt(unw_360$CIR[unw_360$analysis_group == "IE - No primaquine"]),
+  fmt(unw_360$lower_CIR[unw_360$analysis_group == "IE - No primaquine"]),
+  fmt(unw_360$upper_CIR[unw_360$analysis_group == "IE - No primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax recurrence was %s%% (95%%CI %s–%s) at 360 days after treatment with high-dose PQ in IE.\n",
+  fmt(unw_360$CIR[unw_360$analysis_group == "IE - High-dose primaquine"]),
+  fmt(unw_360$lower_CIR[unw_360$analysis_group == "IE - High-dose primaquine"]),
+  fmt(unw_360$upper_CIR[unw_360$analysis_group == "IE - High-dose primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in OPRA.\n",
+  fmt(wt_360$CIR[wt_360$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360$lower_CIR[wt_360$analysis_group == "OPRA - No primaquine"]),
+  fmt(wt_360$upper_CIR[wt_360$analysis_group == "OPRA - No primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with low-dose PQ in OPRA.\n",
+  fmt(wt_360$CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360$lower_CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"]),
+  fmt(wt_360$upper_CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment without PQ in IE.\n",
+  fmt(wt_360$CIR[wt_360$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360$lower_CIR[wt_360$analysis_group == "IE - No primaquine"]),
+  fmt(wt_360$upper_CIR[wt_360$analysis_group == "IE - No primaquine"])
+))
+
+cat(sprintf(
+  "The cumulative incidence risk of P. vivax treatment failure was %s%% (95%%CI %s–%s) at 360 days after treatment with high-dose PQ in IE.\n",
+  fmt(wt_360$CIR[wt_360$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360$lower_CIR[wt_360$analysis_group == "IE - High-dose primaquine"]),
+  fmt(wt_360$upper_CIR[wt_360$analysis_group == "IE - High-dose primaquine"])
+))
+
+```
+
+### Save the CIR of rec and CIR of treatment failure (TTE-Pv3Rs) and their 95%CI into a df
+
+```{r}
+
+# Create dataframe containing CIR and 95% CI estimates at 360 days
+
+CIR_360_anyrec_TTEPv3Rs_summary <- tibble(
+  Method = c("Any_rec", "TTE-Pv3Rs"),
+  
+  OPRA_NoPQ_CIR = c(
+    unw_360$CIR[unw_360$analysis_group == "OPRA - No primaquine"],
+    wt_360$CIR[wt_360$analysis_group == "OPRA - No primaquine"]
+  ),
+  OPRA_NoPQ_lowerCI = c(
+    unw_360$lower_CIR[unw_360$analysis_group == "OPRA - No primaquine"],
+    wt_360$lower_CIR[wt_360$analysis_group == "OPRA - No primaquine"]
+  ),
+  OPRA_NoPQ_upperCI = c(
+    unw_360$upper_CIR[unw_360$analysis_group == "OPRA - No primaquine"],
+    wt_360$upper_CIR[wt_360$analysis_group == "OPRA - No primaquine"]
+  ),
+  
+  OPRA_LowPQ_CIR = c(
+    unw_360$CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"],
+    wt_360$CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"]
+  ),
+  OPRA_LowPQ_lowerCI = c(
+    unw_360$lower_CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"],
+    wt_360$lower_CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"]
+  ),
+  OPRA_LowPQ_upperCI = c(
+    unw_360$upper_CIR[unw_360$analysis_group == "OPRA - Low-dose primaquine"],
+    wt_360$upper_CIR[wt_360$analysis_group == "OPRA - Low-dose primaquine"]
+  ),
+  
+  IE_NoPQ_CIR = c(
+    unw_360$CIR[unw_360$analysis_group == "IE - No primaquine"],
+    wt_360$CIR[wt_360$analysis_group == "IE - No primaquine"]
+  ),
+  IE_NoPQ_lowerCI = c(
+    unw_360$lower_CIR[unw_360$analysis_group == "IE - No primaquine"],
+    wt_360$lower_CIR[wt_360$analysis_group == "IE - No primaquine"]
+  ),
+  IE_NoPQ_upperCI = c(
+    unw_360$upper_CIR[unw_360$analysis_group == "IE - No primaquine"],
+    wt_360$upper_CIR[wt_360$analysis_group == "IE - No primaquine"]
+  ),
+  
+  IE_HighPQ_CIR = c(
+    unw_360$CIR[unw_360$analysis_group == "IE - High-dose primaquine"],
+    wt_360$CIR[wt_360$analysis_group == "IE - High-dose primaquine"]
+  ),
+  IE_HighPQ_lowerCI = c(
+    unw_360$lower_CIR[unw_360$analysis_group == "IE - High-dose primaquine"],
+    wt_360$lower_CIR[wt_360$analysis_group == "IE - High-dose primaquine"]
+  ),
+  IE_HighPQ_upperCI = c(
+    unw_360$upper_CIR[unw_360$analysis_group == "IE - High-dose primaquine"],
+    wt_360$upper_CIR[wt_360$analysis_group == "IE - High-dose primaquine"]
+  )
+)
+
+CIR_360_anyrec_TTEPv3Rs_summary
+
+# Save this
+save(CIR_360_anyrec_TTEPv3Rs_summary,
+       file = "../RData/CIR_analysis/CIR_360_anyrec_TTEPv3Rs_summary.RData")
+
+```
+
+### Now create study-specific plots
+
+# OPRA
+
+```{r}
+
+# OPRA-only plotting datasets
+km_weighted_OPRA_cir_plot <- km_weighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+km_unweighted_OPRA_cir_plot <- km_unweighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+band_weighted_OPRA_cir <- band_weighted_cir %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+band_unweighted_OPRA_cir <- band_unweighted_cir %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+all_bands_OPRA_cir <- bind_rows(
+  band_weighted_OPRA_cir,
+  band_unweighted_OPRA_cir
+)
+
+
+# Order legend entries
+legend_order_OPRA <- c(
+  "OPRA - No primaquine (unweighted)",
+  "OPRA - No primaquine (weighted)",
+  "OPRA - Low-dose primaquine (unweighted)",
+  "OPRA - Low-dose primaquine (weighted)"
+)
+
+
+# Add legend_key column to each CIR plotting dataset and to the band data
+km_weighted_OPRA_cir_plot <- km_weighted_OPRA_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (weighted)"))
+
+km_unweighted_OPRA_cir_plot <- km_unweighted_OPRA_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (unweighted)"))
+
+all_bands_OPRA_cir <- all_bands_OPRA_cir %>%
+  mutate(legend_key = paste0(analysis_group, " (", method, ")"))
+
+
+# OPRA-only CIR plot
+OPRA_cir_plot <- ggplot() +
+  geom_polygon(
+    data = all_bands_OPRA_cir,
+    aes(
+      x = x, y = y,
+      group = interaction(legend_key, interval_id),
+      fill = analysis_group,
+      alpha = method
+    ),
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  geom_step(
+    data = km_weighted_OPRA_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  geom_step(
+    data = km_unweighted_OPRA_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(
+    values = c(
+      "OPRA - No primaquine (weighted)" = "#C44E52",
+      "OPRA - No primaquine (unweighted)" = "#C44E52",
+      "OPRA - Low-dose primaquine (weighted)" = "#0072B2",
+      "OPRA - Low-dose primaquine (unweighted)" = "#0072B2"
+    ),
+    breaks = legend_order_OPRA
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "OPRA - No primaquine (weighted)" = "solid",
+      "OPRA - No primaquine (unweighted)" = "dashed",
+      "OPRA - Low-dose primaquine (weighted)" = "solid",
+      "OPRA - Low-dose primaquine (unweighted)" = "dashed"
+    ),
+    breaks = legend_order_OPRA
+  ) +
+  scale_fill_manual(
+    values = c(
+      "OPRA - No primaquine" = "#C44E52",
+      "OPRA - Low-dose primaquine" = "#0072B2"
+    ),
+    guide = "none"
+  ) +
+  scale_alpha_manual(values = c(
+    "Weighted" = 0.25,
+    "Unweighted" = 0.08
+  )) +
+  scale_x_continuous(breaks = seq(0, 360, by = 30), limits = c(0, 360)) +
+  scale_y_continuous(breaks = seq(0, 0.7, by = 0.1)) +
+  coord_cartesian(ylim = c(0, 0.75)) +
+  labs(
+    title = expression("OPRA: Cumulative incidence risk of " * italic("P. vivax") * " recurrence versus treatment failure"),
+    x = "Time since enrolment (days)",
+    y = "Cumulative incidence risk of recurrence (unweighted)\nor treatment failure (weighted)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16),
+    axis.title = element_text(size = 14),
+    axis.text  = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+OPRA_cir_plot
+
+
+# OPRA risk table
+time_points_OPRA <- seq(0, 360, by = 30)
+
+risk_table_OPRA <- OPRA_IE_sitePAFs_KM_weighted %>%
+  filter(str_detect(analysis_group, "^OPRA")) %>%
+  group_by(analysis_group) %>%
+  group_modify(~ {
+    tibble(
+      dayofobs = time_points_OPRA,
+      Begin_Total = sapply(
+        time_points_OPRA,
+        function(t) {
+          sum(
+            (.x$Events_count + .x$Censored)[
+              .x$dayofobs >= t
+            ],
+            na.rm = TRUE
+          )
+        }
+      )
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    analysis_group = factor(
+      analysis_group,
+      levels = c(
+        "OPRA - Low-dose primaquine",
+        "OPRA - No primaquine"
+      )
+    )
+  )
+
+risk_table_OPRA
+
+
+# OPRA risk table for plotting
+risk_plot_OPRA <- ggplot(
+  risk_table_OPRA,
+  aes(x = dayofobs, y = analysis_group, label = round(Begin_Total))
+) +
+  geom_text(size = 4) +
+  scale_x_continuous(breaks = time_points_OPRA, labels = NULL) +
+  labs(x = NULL, y = NULL, title = "Number of patients at risk") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.text.y = element_text(size = 12),
+    axis.title.y = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+
+# Combine CIR and risk table plots to make final OPRA plot
+OPRA_cir_bootstrap_plot_with_risk <- OPRA_cir_plot / risk_plot_OPRA +
+  plot_layout(heights = c(4, 1))
+
+OPRA_cir_bootstrap_plot_with_risk
+
+# Save plot
+#ggsave("../Outputs/OPRA_CIR_bootstrap_weighted_unweighted.png", plot = OPRA_cir_bootstrap_plot_with_risk, width = 18, height = 12, dpi = 300, bg = "white")
+
+```
+
+# IMPROV Ethiopia
+
+```{r}
+
+# IE-only plotting datasets
+km_weighted_IE_cir_plot <- km_weighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+km_unweighted_IE_cir_plot <- km_unweighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+band_weighted_IE_cir <- band_weighted_cir %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+band_unweighted_IE_cir <- band_unweighted_cir %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+all_bands_IE_cir <- bind_rows(
+  band_weighted_IE_cir,
+  band_unweighted_IE_cir
+)
+
+
+# Order legend entries
+legend_order_IE <- c(
+  "IE - No primaquine (unweighted)",
+  "IE - No primaquine (weighted)",
+  "IE - High-dose primaquine (unweighted)",
+  "IE - High-dose primaquine (weighted)"
+)
+
+
+# Add legend_key column to each CIR plotting dataset and to the band data
+km_weighted_IE_cir_plot <- km_weighted_IE_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (weighted)"))
+
+km_unweighted_IE_cir_plot <- km_unweighted_IE_cir_plot %>%
+  mutate(legend_key = paste0(analysis_group, " (unweighted)"))
+
+all_bands_IE_cir <- all_bands_IE_cir %>%
+  mutate(legend_key = paste0(analysis_group, " (", method, ")"))
+
+
+# IE-only CIR plot
+IE_cir_plot <- ggplot() +
+  geom_polygon(
+    data = all_bands_IE_cir,
+    aes(
+      x = x, y = y,
+      group = interaction(legend_key, interval_id),
+      fill = analysis_group,
+      alpha = method
+    ),
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  geom_step(
+    data = km_weighted_IE_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  geom_step(
+    data = km_unweighted_IE_cir_plot,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(
+    values = c(
+      "IE - No primaquine (weighted)" = "#D55E00",
+      "IE - No primaquine (unweighted)" = "#D55E00",
+      "IE - High-dose primaquine (weighted)" = "#006D5B",
+      "IE - High-dose primaquine (unweighted)" = "#006D5B"
+    ),
+    breaks = legend_order_IE
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "IE - No primaquine (weighted)" = "solid",
+      "IE - No primaquine (unweighted)" = "dashed",
+      "IE - High-dose primaquine (weighted)" = "solid",
+      "IE - High-dose primaquine (unweighted)" = "dashed"
+    ),
+    breaks = legend_order_IE
+  ) +
+  scale_fill_manual(
+    values = c(
+      "IE - No primaquine" = "#D55E00",
+      "IE - High-dose primaquine" = "#006D5B"
+    ),
+    guide = "none"
+  ) +
+  scale_alpha_manual(values = c(
+    "Weighted" = 0.25,
+    "Unweighted" = 0.08
+  )) +
+  scale_x_continuous(breaks = seq(0, 360, by = 30), limits = c(0, 360)) +
+  scale_y_continuous(breaks = seq(0, 0.7, by = 0.1)) +
+  coord_cartesian(ylim = c(0, 0.75)) +
+  labs(
+    title = expression("IMPROV Ethiopia: Cumulative incidence risk of " * italic("P. vivax") * " recurrence versus treatment failure"),
+    x = "Time since enrolment (days)",
+    y = "Cumulative incidence risk of recurrence (unweighted)\nor treatment failure (weighted)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16),
+    axis.title = element_text(size = 14),
+    axis.text  = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+IE_cir_plot
+
+
+# IE risk table
+time_points_IE <- seq(0, 360, by = 30)
+
+risk_table_IE <- OPRA_IE_sitePAFs_KM_weighted %>%
+  filter(str_detect(analysis_group, "^IE")) %>%
+  group_by(analysis_group) %>%
+  group_modify(~ {
+    tibble(
+      dayofobs = time_points_IE,
+      Begin_Total = sapply(
+        time_points_IE,
+        function(t) {
+          sum(
+            (.x$Events_count + .x$Censored)[
+              .x$dayofobs >= t
+            ],
+            na.rm = TRUE
+          )
+        }
+      )
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    analysis_group = factor(
+      analysis_group,
+      levels = c(
+        "IE - High-dose primaquine",
+        "IE - No primaquine"
+      )
+    )
+  )
+
+risk_table_IE
+
+
+# IE risk table for plotting
+risk_plot_IE <- ggplot(
+  risk_table_IE,
+  aes(x = dayofobs, y = analysis_group, label = round(Begin_Total))
+) +
+  geom_text(size = 4) +
+  scale_x_continuous(breaks = time_points_IE, labels = NULL) +
+  labs(x = NULL, y = NULL, title = "Number of patients at risk") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.text.y = element_text(size = 12),
+    axis.title.y = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+
+# Combine CIR and risk table plots to make final IE plot
+IE_cir_bootstrap_plot_with_risk <- IE_cir_plot / risk_plot_IE +
+  plot_layout(heights = c(4, 1))
+
+IE_cir_bootstrap_plot_with_risk
+
+
+# Save plot
+#ggsave("../Outputs/IE_CIR_bootstrap_weighted_unweighted.png", plot = IE_cir_bootstrap_plot_with_risk, width = 18, height = 12, dpi = 300, bg = "white")
+
+```
+
+# Plot the study-specific CIR plots side by side in one figure
+#   - i.e. create a panelled figure
+
+```{r}
+
+# Create a versions of the OPRA and IE plots with different titles, and in the case of IE omitting the y axis title
+OPRA_cir_plot_panel <- OPRA_cir_plot +
+  labs(title = "OPRA")
+
+IE_cir_plot_panel <- IE_cir_plot +
+  labs(
+    title = "IMPROV Ethiopia",
+    y = NULL
+  ) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank()
+  )
+
+
+# Rebuild these versions with risk tables
+OPRA_cir_panel_with_risk <-
+  OPRA_cir_plot_panel / risk_plot_OPRA +
+  plot_layout(heights = c(4, 1))
+
+IE_cir_panel_with_risk <-
+  IE_cir_plot_panel / risk_plot_IE +
+  plot_layout(heights = c(4, 1))
+
+
+# Combine the study-specific CIR plots side by side
+combined_study_plot <-
+  (OPRA_cir_panel_with_risk | IE_cir_panel_with_risk) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+combined_study_plot
+
+
+# Save plot
+#ggsave("../Outputs/OPRA_IE_CIR_bootstrap_weighted_unweighted_panelled.png", plot = combined_study_plot, width = 25, height = 10, dpi = 300, bg = "white")
+
+
+```
+
+# Create a modified version of this plot:
+- use the same orange for the no PQ groups in both trials
+- shorten the labels for the risk table treatment group headings
+- streamline the legend
+- keep the y axis ticks (but not title) for the IE plot
+
+```{r}
+
+#----------------------------
+# New version with:
+# - same orange for No PQ in both trials
+# - shorter risk table labels
+# - shortened legend labels with no study names
+# - IE keeps y-axis ticks/labels, but no y-axis title
+#----------------------------
+
+# Shared colours
+no_pq_col <- "#D55E00"   # same orange for No PQ in both trials
+opra_low_col <- "#0072B2"
+ie_high_col  <- "#006D5B"
+
+
+#==================================================
+# OPRA
+#==================================================
+
+# OPRA-only plotting datasets
+km_weighted_OPRA_cir_plot_v2 <- km_weighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+km_unweighted_OPRA_cir_plot_v2 <- km_unweighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+band_weighted_OPRA_cir_v2 <- band_weighted_cir %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+band_unweighted_OPRA_cir_v2 <- band_unweighted_cir %>%
+  filter(str_detect(analysis_group, "^OPRA"))
+
+all_bands_OPRA_cir_v2 <- bind_rows(
+  band_weighted_OPRA_cir_v2,
+  band_unweighted_OPRA_cir_v2
+)
+
+# Order legend entries
+legend_order_OPRA_v2 <- c(
+  "No PQ (unweighted)",
+  "No PQ (weighted)",
+  "Low-dose PQ (unweighted)",
+  "Low-dose PQ (weighted)"
+)
+
+# Add legend_key column to each CIR plotting dataset and to the band data
+km_weighted_OPRA_cir_plot_v2 <- km_weighted_OPRA_cir_plot_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ (weighted)",
+      str_detect(analysis_group, "Low-dose primaquine") ~ "Low-dose PQ (weighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+km_unweighted_OPRA_cir_plot_v2 <- km_unweighted_OPRA_cir_plot_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ (unweighted)",
+      str_detect(analysis_group, "Low-dose primaquine") ~ "Low-dose PQ (unweighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+all_bands_OPRA_cir_v2 <- all_bands_OPRA_cir_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") & method == "Weighted" ~ "No PQ (weighted)",
+      str_detect(analysis_group, "No primaquine") & method == "Unweighted" ~ "No PQ (unweighted)",
+      str_detect(analysis_group, "Low-dose primaquine") & method == "Weighted" ~ "Low-dose PQ (weighted)",
+      str_detect(analysis_group, "Low-dose primaquine") & method == "Unweighted" ~ "Low-dose PQ (unweighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+# OPRA-only CIR plot
+OPRA_cir_plot_v2 <- ggplot() +
+  geom_polygon(
+    data = all_bands_OPRA_cir_v2,
+    aes(
+      x = x, y = y,
+      group = interaction(legend_key, interval_id),
+      fill = analysis_group,
+      alpha = method
+    ),
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  geom_step(
+    data = km_weighted_OPRA_cir_plot_v2,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  geom_step(
+    data = km_unweighted_OPRA_cir_plot_v2,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(
+    values = c(
+      "No PQ (weighted)" = no_pq_col,
+      "No PQ (unweighted)" = no_pq_col,
+      "Low-dose PQ (weighted)" = opra_low_col,
+      "Low-dose PQ (unweighted)" = opra_low_col
+    ),
+    breaks = legend_order_OPRA_v2
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "No PQ (weighted)" = "solid",
+      "No PQ (unweighted)" = "dashed",
+      "Low-dose PQ (weighted)" = "solid",
+      "Low-dose PQ (unweighted)" = "dashed"
+    ),
+    breaks = legend_order_OPRA_v2
+  ) +
+  scale_fill_manual(
+    values = c(
+      "OPRA - No primaquine" = no_pq_col,
+      "OPRA - Low-dose primaquine" = opra_low_col
+    ),
+    guide = "none"
+  ) +
+  scale_alpha_manual(values = c(
+    "Weighted" = 0.25,
+    "Unweighted" = 0.08
+  )) +
+  scale_x_continuous(breaks = seq(0, 360, by = 30), limits = c(0, 360)) +
+  scale_y_continuous(breaks = seq(0, 0.7, by = 0.1)) +
+  coord_cartesian(ylim = c(0, 0.75)) +
+  labs(
+    title = expression("OPRA: Cumulative incidence risk of " * italic("P. vivax") * " recurrence versus treatment failure"),
+    x = "Time since enrolment (days)",
+    y = "Cumulative incidence risk of recurrence (unweighted)\nor treatment failure (weighted)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16),
+    axis.title = element_text(size = 14),
+    axis.text  = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+# OPRA risk table
+time_points_OPRA_v2 <- seq(0, 360, by = 30)
+
+risk_table_OPRA_v2 <- OPRA_IE_sitePAFs_KM_weighted %>%
+  filter(str_detect(analysis_group, "^OPRA")) %>%
+  group_by(analysis_group) %>%
+  group_modify(~ {
+    tibble(
+      dayofobs = time_points_OPRA_v2,
+      Begin_Total = sapply(
+        time_points_OPRA_v2,
+        function(t) {
+          sum(
+            (.x$Events_count + .x$Censored)[
+              .x$dayofobs >= t
+            ],
+            na.rm = TRUE
+          )
+        }
+      )
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    risk_label = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ",
+      str_detect(analysis_group, "Low-dose primaquine") ~ "Low-dose PQ",
+      TRUE ~ analysis_group
+    ),
+    risk_label = factor(
+      risk_label,
+      levels = c("Low-dose PQ", "No PQ")
+    )
+  )
+
+risk_table_OPRA_v2
+
+# OPRA risk table for plotting
+risk_plot_OPRA_v2 <- ggplot(
+  risk_table_OPRA_v2,
+  aes(x = dayofobs, y = risk_label, label = round(Begin_Total))
+) +
+  geom_text(size = 4) +
+  scale_x_continuous(breaks = time_points_OPRA_v2, labels = NULL) +
+  labs(x = NULL, y = NULL, title = "Number of patients at risk") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.text.y = element_text(size = 12),
+    axis.title.y = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# Combine CIR and risk table plots to make final OPRA plot
+OPRA_cir_bootstrap_plot_with_risk_v2 <- OPRA_cir_plot_v2 / risk_plot_OPRA_v2 +
+  plot_layout(heights = c(4, 1))
+
+
+#==================================================
+# IMPROV Ethiopia
+#==================================================
+
+# IE-only plotting datasets
+km_weighted_IE_cir_plot_v2 <- km_weighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+km_unweighted_IE_cir_plot_v2 <- km_unweighted_cir_plot %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+band_weighted_IE_cir_v2 <- band_weighted_cir %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+band_unweighted_IE_cir_v2 <- band_unweighted_cir %>%
+  filter(str_detect(analysis_group, "^IE"))
+
+all_bands_IE_cir_v2 <- bind_rows(
+  band_weighted_IE_cir_v2,
+  band_unweighted_IE_cir_v2
+)
+
+# Order legend entries
+legend_order_IE_v2 <- c(
+  "No PQ (unweighted)",
+  "No PQ (weighted)",
+  "High-dose PQ (unweighted)",
+  "High-dose PQ (weighted)"
+)
+
+# Add legend_key column to each CIR plotting dataset and to the band data
+km_weighted_IE_cir_plot_v2 <- km_weighted_IE_cir_plot_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ (weighted)",
+      str_detect(analysis_group, "High-dose primaquine") ~ "High-dose PQ (weighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+km_unweighted_IE_cir_plot_v2 <- km_unweighted_IE_cir_plot_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ (unweighted)",
+      str_detect(analysis_group, "High-dose primaquine") ~ "High-dose PQ (unweighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+all_bands_IE_cir_v2 <- all_bands_IE_cir_v2 %>%
+  mutate(
+    legend_key = case_when(
+      str_detect(analysis_group, "No primaquine") & method == "Weighted" ~ "No PQ (weighted)",
+      str_detect(analysis_group, "No primaquine") & method == "Unweighted" ~ "No PQ (unweighted)",
+      str_detect(analysis_group, "High-dose primaquine") & method == "Weighted" ~ "High-dose PQ (weighted)",
+      str_detect(analysis_group, "High-dose primaquine") & method == "Unweighted" ~ "High-dose PQ (unweighted)",
+      TRUE ~ analysis_group
+    )
+  )
+
+# IE-only CIR plot
+IE_cir_plot_v2 <- ggplot() +
+  geom_polygon(
+    data = all_bands_IE_cir_v2,
+    aes(
+      x = x, y = y,
+      group = interaction(legend_key, interval_id),
+      fill = analysis_group,
+      alpha = method
+    ),
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  geom_step(
+    data = km_weighted_IE_cir_plot_v2,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  geom_step(
+    data = km_unweighted_IE_cir_plot_v2,
+    aes(x = dayofobs, y = CIR, colour = legend_key, linetype = legend_key),
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(
+    values = c(
+      "No PQ (weighted)" = no_pq_col,
+      "No PQ (unweighted)" = no_pq_col,
+      "High-dose PQ (weighted)" = ie_high_col,
+      "High-dose PQ (unweighted)" = ie_high_col
+    ),
+    breaks = legend_order_IE_v2
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "No PQ (weighted)" = "solid",
+      "No PQ (unweighted)" = "dashed",
+      "High-dose PQ (weighted)" = "solid",
+      "High-dose PQ (unweighted)" = "dashed"
+    ),
+    breaks = legend_order_IE_v2
+  ) +
+  scale_fill_manual(
+    values = c(
+      "IE - No primaquine" = no_pq_col,
+      "IE - High-dose primaquine" = ie_high_col
+    ),
+    guide = "none"
+  ) +
+  scale_alpha_manual(values = c(
+    "Weighted" = 0.25,
+    "Unweighted" = 0.08
+  )) +
+  scale_x_continuous(breaks = seq(0, 360, by = 30), limits = c(0, 360)) +
+  scale_y_continuous(breaks = seq(0, 0.7, by = 0.1)) +
+  coord_cartesian(ylim = c(0, 0.75)) +
+  labs(
+    title = expression("IMPROV Ethiopia: Cumulative incidence risk of " * italic("P. vivax") * " recurrence versus treatment failure"),
+    x = "Time since enrolment (days)",
+    y = "Cumulative incidence risk of recurrence (unweighted)\nor treatment failure (weighted)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16),
+    axis.title = element_text(size = 14),
+    axis.text  = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+# IE risk table
+time_points_IE_v2 <- seq(0, 360, by = 30)
+
+risk_table_IE_v2 <- OPRA_IE_sitePAFs_KM_weighted %>%
+  filter(str_detect(analysis_group, "^IE")) %>%
+  group_by(analysis_group) %>%
+  group_modify(~ {
+    tibble(
+      dayofobs = time_points_IE_v2,
+      Begin_Total = sapply(
+        time_points_IE_v2,
+        function(t) {
+          sum(
+            (.x$Events_count + .x$Censored)[
+              .x$dayofobs >= t
+            ],
+            na.rm = TRUE
+          )
+        }
+      )
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    risk_label = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "No PQ",
+      str_detect(analysis_group, "High-dose primaquine") ~ "High-dose PQ",
+      TRUE ~ analysis_group
+    ),
+    risk_label = factor(
+      risk_label,
+      levels = c("High-dose PQ", "No PQ")
+    )
+  )
+
+risk_table_IE_v2
+
+# IE risk table for plotting
+risk_plot_IE_v2 <- ggplot(
+  risk_table_IE_v2,
+  aes(x = dayofobs, y = risk_label, label = round(Begin_Total))
+) +
+  geom_text(size = 4) +
+  scale_x_continuous(breaks = time_points_IE_v2, labels = NULL) +
+  labs(x = NULL, y = NULL, title = "Number of patients at risk") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.text.y = element_text(size = 12),
+    axis.title.y = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# Combine CIR and risk table plots to make final IE plot
+IE_cir_bootstrap_plot_with_risk_v2 <- IE_cir_plot_v2 / risk_plot_IE_v2 +
+  plot_layout(heights = c(4, 1))
+
+
+#==================================================
+# Panelled study-specific figure
+#==================================================
+
+OPRA_cir_plot_panel_v2 <- OPRA_cir_plot_v2 +
+  labs(title = "OPRA")
+
+IE_cir_plot_panel_v2 <- IE_cir_plot_v2 +
+  labs(
+    title = "IMPROV Ethiopia",
+    y = NULL
+  )
+
+# Rebuild these versions with risk tables
+OPRA_cir_panel_with_risk_v2 <-
+  OPRA_cir_plot_panel_v2 / risk_plot_OPRA_v2 +
+  plot_layout(heights = c(4, 1))
+
+IE_cir_panel_with_risk_v2 <-
+  IE_cir_plot_panel_v2 / risk_plot_IE_v2 +
+  plot_layout(heights = c(4, 1))
+
+# Combine the study-specific CIR plots side by side
+combined_study_plot_v2 <-
+  (OPRA_cir_panel_with_risk_v2 | IE_cir_panel_with_risk_v2) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+combined_study_plot_v2
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_CIR_weighted_unweighted.png", plot = combined_study_plot_v2, width = 20, height = 10, dpi = 300, bg = "white")
+
+```
+
+# Estimate hazard ratios and p values for comparing reinf-unadjusted or reinf-adjusted estimates between treatment groups in each trial
+
+Overview:
+- fit standard Cox PH regression model within each trial for unweighted analysis (reinfection-unadjusted)
+- estimate HRs, 95%CI, and p values
+- fit weighted Cox PH regression model within each trial for weighted analysis (reinfection-adjusted)
+- verify that weighted Cox regression reproduces standard Cox regression analysis when P(failure) set to one for each first recurrence
+- estimate the 95%CI and p values around the weighted HRs using bootstrap resampling of patients (as for the weighted K-M analysis)
+- construct a forest plot
+
+In weighted analysis, estimating the hazard of treatment failure, where uncertain failures contribute fractionally according to their probability of being a failure.
+I.e., participants with a recurrence contribute to the treatment-failure hazard in proportion to the probability that their recurrence represents treatment failure.
+The risk set remains the observed study population.
+
+
+# Unweighted analysis
+# Fit a Cox proportional hazards regression model to data from each trial separately
+
+```{r}
+
+# Step 1: split into trial-specific datasets
+OPRA_dat <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  filter(study == "OPRA") %>%
+  mutate(
+    PQ = factor(PQ, levels = c("No primaquine", "Low-dose primaquine"))
+  )
+
+IE_dat <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  filter(study == "IE") %>%
+  mutate(
+    PQ = factor(PQ, levels = c("No primaquine", "High-dose primaquine"))
+  )
+
+# Quick check
+table(OPRA_dat$PQ)
+table(IE_dat$PQ)
+
+
+# Step 2: fit unweighted Cox models
+cox_OPRA_unw <- coxph(
+  Surv(dayofobs, event) ~ PQ,
+  data = OPRA_dat
+)
+
+cox_IE_unw <- coxph(
+  Surv(dayofobs, event) ~ PQ,
+  data = IE_dat
+)
+
+# View results
+summary(cox_OPRA_unw)
+summary(cox_IE_unw)
+
+
+# Summary table
+extract_cox_summary <- function(fit, trial, comparison) {
+  g <- broom::glance(fit)
+  t <- broom::tidy(fit, exponentiate = TRUE, conf.int = TRUE)
+
+  tibble(
+    Trial = trial,
+    Comparison = comparison,
+    N = g$n,
+    Events = g$nevent,
+    HR = t$estimate[1],
+    CI_low = t$conf.low[1],
+    CI_high = t$conf.high[1],
+    p_value = t$p.value[1]
+  )
+}
+
+cox_summary_table_unweighted <- bind_rows(
+  extract_cox_summary(cox_OPRA_unw, "OPRA", "Low-dose primaquine vs no primaquine"),
+  extract_cox_summary(cox_IE_unw, "IMPROV Ethiopia", "High-dose primaquine vs no primaquine")
+)
+
+cox_summary_table_unweighted
+
+```
+
+# Weighted analysis
+# Fit a Cox proportional hazards regression model to data from each trial separately
+
+# See manuscript Methods for details
+# In the same way we adapted the K-M formula for weighted analysis, here we adapt the standard Cox regression model partial log-likelihood formula for weighted analysis
+# As we did for the K-M analysis, we weight recurrences by their P(failure) but keep the risk set the same (no. pts at risk) and treat censored observations in the same way as a standard Cox regression model
+# The 95%CI and p values are estimated by bootstrapping (below), so this function only returns the point estimate of beta (log HR)
+
+```{r}
+
+# Custom event-weighted Cox model:
+# - risk sets are unweighted - i.e. participant risk set is unchanged
+# - only event contributions are weighted by final_prob_failure
+# - Efron tie handling (same methods as standard Cox PH regression function in R)
+
+fit_event_weighted_cox_efron <- function(dat,
+                                         time_var = "dayofobs",
+                                         event_var = "event",
+                                         group_var = "PQ",
+                                         weight_var = "final_prob_failure") {
+
+  dat <- dat %>%
+    mutate(
+      time  = .data[[time_var]],
+      event = .data[[event_var]],
+      grp0  = .data[[group_var]],
+      weight = .data[[weight_var]]
+    ) %>%
+    mutate(
+      group = as.integer(grp0 != levels(factor(grp0))[1]),  # 0 = reference, 1 = treatment
+      event_weight = if_else(event == 1, coalesce(weight, 0), 0)
+    ) %>%
+    arrange(time, desc(event))
+
+  neg_loglik <- function(beta) {
+    eta <- beta * dat$group
+    exp_eta <- exp(eta)
+
+    ll <- 0
+    event_times <- sort(unique(dat$time[dat$event == 1]))
+
+    for (t in event_times) {
+      idx_event <- which(dat$time == t & dat$event == 1)
+      idx_risk  <- which(dat$time >= t)
+
+      d <- length(idx_event)                    # number of tied events at time t
+      W <- sum(dat$event_weight[idx_event], na.rm = TRUE)  # total event weight
+
+      if (d == 0 || W == 0) next
+
+      S0 <- sum(exp_eta[idx_risk], na.rm = TRUE)
+      S1 <- sum(exp_eta[idx_event], na.rm = TRUE)
+
+      # weighted event contribution
+      ll <- ll + sum(dat$event_weight[idx_event] * eta[idx_event], na.rm = TRUE)
+
+      # Efron-style tie correction, scaled by mean event weight in the tied set
+      for (l in 0:(d - 1)) {
+        ll <- ll - (W / d) * log(S0 - (l / d) * S1)
+      }
+    }
+
+    return(-ll)
+  }
+
+  fit <- optim(
+    par = 0,
+    fn = neg_loglik,
+    method = "BFGS"
+  )
+
+  list(
+    beta = fit$par[1],
+    HR = exp(fit$par[1]),
+    convergence = fit$convergence,
+    logLik = -fit$value
+  )
+}
+
+
+# OPRA
+opra_weighted_fit <- fit_event_weighted_cox_efron(OPRA_dat)
+opra_weighted_fit
+
+
+# IE
+ie_weighted_fit <- fit_event_weighted_cox_efron(IE_dat)
+ie_weighted_fit
+
+
+```
+
+# Check that the custom weighted Cox PH regression function returns the same HR as standard Cox PH regression analysis when all recurrence event weights are set to 1
+
+```{r}
+
+# Create test datasets where every observed recurrence has a weight (P(failure)) of 1
+OPRA_dat_test <- OPRA_dat %>%
+  mutate(final_prob_failure = if_else(event == 1, 1, NA_real_))
+
+IE_dat_test <- IE_dat %>%
+  mutate(final_prob_failure = if_else(event == 1, 1, NA_real_))
+
+
+# Fit the custom model
+opra_test <- fit_event_weighted_cox_efron(OPRA_dat_test)
+ie_test   <- fit_event_weighted_cox_efron(IE_dat_test)
+
+# Compare with the standard Efron Cox model
+tibble(
+  Trial = c("OPRA", "IMPROV Ethiopia"),
+  beta_custom_weights1 = c(opra_test$beta, ie_test$beta),
+  beta_coxph = c(unname(coef(cox_OPRA_unw)), unname(coef(cox_IE_unw))),
+  HR_custom_weights1 = c(opra_test$HR, ie_test$HR),
+  HR_coxph = c(unname(exp(coef(cox_OPRA_unw))), unname(exp(coef(cox_IE_unw))))
+)
+
+# Shows that the custom function reproduces the standard Efron Cox model HR when all recurrence event weights are 1 (i.e. the P(failure) is set to 1 for each first recurrence) for both trials
+
+
+```
+
+# Bootstrap the weighted Cox model (participants resampled with replacement, exactly as we did for the weighted KM)
+# i.e. Generate the 95%CI and p value around the HR using bootstrapping
+
+```{r}
+
+# Build function to bootstrap, sampling pts with replacement - do 200 replicates to mirror the weighted KM analysis
+#   - keep no. pts per treatment group preserved
+
+bootstrap_event_weighted_cox_by_arm <- function(dat, B = 200,
+                                                time_var = "dayofobs",
+                                                event_var = "event",
+                                                group_var = "PQ",
+                                                weight_var = "final_prob_failure") {
+
+  group_levels <- levels(factor(dat[[group_var]]))
+
+  purrr::map_dfr(seq_len(B), function(b) {
+
+    boot_dat <- dat %>%
+      group_by(.data[[group_var]]) %>%
+      group_modify(~ {
+        ids <- unique(.x$patientid)
+        sampled_ids <- sample(ids, size = length(ids), replace = TRUE)
+
+        purrr::map_dfr(sampled_ids, function(id) {
+          .x %>% filter(patientid == id)
+        })
+      }) %>%
+      ungroup() %>%
+      mutate(
+        "{group_var}" := factor(.data[[group_var]], levels = group_levels)
+      )
+
+    fit <- fit_event_weighted_cox_efron(
+      boot_dat,
+      time_var = time_var,
+      event_var = event_var,
+      group_var = group_var,
+      weight_var = weight_var
+    )
+
+    tibble(
+      bootstrap = b,
+      beta = fit$beta,
+      HR = fit$HR,
+      convergence = fit$convergence
+    )
+  })
+}
+
+
+# Run for each trial separately
+tic()
+opra_boot <- bootstrap_event_weighted_cox_by_arm(OPRA_dat, B = 200)
+toc()
+
+tic()
+ie_boot   <- bootstrap_event_weighted_cox_by_arm(IE_dat, B = 200)
+toc() # 2.5mins
+
+
+# Save bootstrap replicates
+save(opra_boot,
+     file = "../RData/CIR_analysis/OPRA_Cox_weighted_bootstrap_replicates.RData")
+
+save(ie_boot,
+     file = "../RData/CIR_analysis/IE_sitePAFs_Cox_weighted_bootstrap_replicates.RData")
+
+
+# Summarise bootstrap results into percentile CIs and SE
+summarise_bootstrap_cox <- function(boot_df) {
+  boot_df %>%
+    summarise(
+      beta_boot = mean(beta, na.rm = TRUE),
+      se_boot = sd(beta, na.rm = TRUE),
+      HR_boot = exp(mean(beta, na.rm = TRUE)),
+      HR_low = exp(quantile(beta, 0.025, na.rm = TRUE)),
+      HR_high = exp(quantile(beta, 0.975, na.rm = TRUE)),
+      .groups = "drop"
+    )
+}
+
+opra_boot_summary <- summarise_bootstrap_cox(opra_boot)
+ie_boot_summary   <- summarise_bootstrap_cox(ie_boot)
+
+opra_boot_summary
+ie_boot_summary
+
+
+# Estimate the no. of first treatment failures occurring in each trial (sum of failure probabilities)
+weighted_events <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  filter(event == 1) %>%
+  group_by(study) %>%
+  summarise(
+    Events = sum(final_prob_failure, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Trial = recode(study,
+      "IE" = "IMPROV Ethiopia",
+      "OPRA" = "OPRA"
+    )
+  ) %>%
+  select(Trial, Events)
+
+
+## Make final summary table where, for the weighted analysis, the SE, 95%CI, and p values for the HR were generated using bootstrapping
+
+# Weighted table using bootstrap metrics
+cox_summary_table_weighted_boot <- tibble(
+  Trial = c("OPRA", "IMPROV Ethiopia"),
+  Comparison = c("Low-dose primaquine vs no primaquine",
+                 "High-dose primaquine vs no primaquine"),
+  N = c(nrow(OPRA_dat), nrow(IE_dat)),
+  HR = c(opra_boot_summary$HR_boot, ie_boot_summary$HR_boot),
+  CI_low = c(opra_boot_summary$HR_low, ie_boot_summary$HR_low),
+  CI_high = c(opra_boot_summary$HR_high, ie_boot_summary$HR_high),
+  p_value = c(
+    2 * pnorm(-abs(opra_boot_summary$beta_boot / opra_boot_summary$se_boot)),
+    2 * pnorm(-abs(ie_boot_summary$beta_boot / ie_boot_summary$se_boot))
+  )
+) %>%
+  left_join(weighted_events, by = "Trial") %>%
+  mutate(Analysis = "Weighted")
+
+# Combine with unweighted table
+cox_summary_table_final <- bind_rows(
+  cox_summary_table_unweighted %>%
+    mutate(Analysis = "Unweighted"),
+  cox_summary_table_weighted_boot
+) %>%
+  select(
+    Analysis,
+    Trial,
+    Comparison,
+    N,
+    Events,
+    HR,
+    CI_low,
+    CI_high,
+    p_value
+  ) %>%
+  arrange(Trial, Analysis)
+
+cox_summary_table_final
+
+```
+
+# Bootstrap the weights = 1 check
+# i.e. compare the bootstrap 95%CI from the custom weighted Cox model (all recurrence weights set to 1) with the standard Cox model 95%CI
+#   - HRs are identical (see above); any differences in the 95%CI reflect the different methods used for variance estimation (bootstrap vs. model-based)
+#   - run after the main bootstrap so the reported weighted results are unaffected by the extra random draws
+
+```{r}
+
+tic()
+opra_test_boot <- bootstrap_event_weighted_cox_by_arm(OPRA_dat_test, B = 200)
+ie_test_boot   <- bootstrap_event_weighted_cox_by_arm(IE_dat_test, B = 200)
+toc()
+
+opra_test_boot_summary <- summarise_bootstrap_cox(opra_test_boot)
+ie_test_boot_summary   <- summarise_bootstrap_cox(ie_test_boot)
+
+# Compare with the standard Cox model (unweighted) results
+weights1_check <- cox_summary_table_unweighted %>%
+  select(Trial, HR_coxph = HR, CI_low_coxph = CI_low, CI_high_coxph = CI_high) %>%
+  left_join(
+    tibble(
+      Trial = c("OPRA", "IMPROV Ethiopia"),
+      HR_weights1 = c(opra_test$HR, ie_test$HR),
+      CI_low_weights1_boot = c(opra_test_boot_summary$HR_low, ie_test_boot_summary$HR_low),
+      CI_high_weights1_boot = c(opra_test_boot_summary$HR_high, ie_test_boot_summary$HR_high)
+    ),
+    by = "Trial"
+  )
+
+knitr::kable(weights1_check, digits = 3, align = "l")
+
+```
+
+# Check that the weighted K-M analysis returns the same CIR as standard K-M analysis when all recurrence event weights are set to 1
+#   - point estimates: compare the whole weighted curve (all weights = 1) with the standard K-M curve
+#   - 95%CI: bootstrap the weighted curve (all weights = 1) exactly as for the main weighted analysis and compare with the standard K-M 95%CI at 360 days
+#   - any differences in the 95%CI reflect the different methods used for variance estimation (bootstrap vs. Greenwood)
+#   - run after the main bootstraps so the reported weighted results are unaffected by the extra random draws
+
+```{r}
+
+# Test dataset where every observed first recurrence has a weight (P(failure)) of 1
+km_test_dat <- OPRA_IE_sitePAFs_KM_analysis_pooled %>%
+  mutate(final_prob_failure = if_else(Censored == 0, 1, NA_real_))
+
+
+# Weighted CIR curves (all weights = 1) from the original data
+km_test_cir <- km_test_dat %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(calc_weighted_cir) %>%
+  select(analysis_group, dayofobs, CIR_weights1 = CIR)
+
+
+# Compare the whole curve with the standard K-M curve at every time point in the standard K-M output
+km_test_curve_compare <- km_unweighted_pooled_cir %>%
+  select(analysis_group, dayofobs, CIR_standard = CIR) %>%
+  left_join(km_test_cir, by = c("analysis_group", "dayofobs"))
+
+km_test_curve_compare %>%
+  group_by(analysis_group) %>%
+  summarise(
+    n_time_points = n(),
+    n_missing = sum(is.na(CIR_weights1)),
+    max_abs_difference = max(abs(CIR_weights1 - CIR_standard), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+# Bootstrap the weighted curves (all weights = 1)
+tic()
+km_test_bootstrap_curves <- km_test_dat %>%
+  group_split(analysis_group) %>%
+  purrr::map_dfr(~ bootstrap_weighted_cir(.x, B = 200))
+toc()
+
+km_test_bootstrap_ci <- km_test_bootstrap_curves %>%
+  left_join(weighted_time_grid, by = "analysis_group") %>%
+  group_by(analysis_group, bootstrap) %>%
+  tidyr::complete(dayofobs = unlist(time_points)) %>%
+  arrange(dayofobs, .by_group = TRUE) %>%
+  tidyr::fill(CIR, .direction = "down") %>%
+  ungroup() %>%
+  group_by(analysis_group, dayofobs) %>%
+  summarise(
+    lower_CIR = quantile(CIR, 0.025, na.rm = TRUE),
+    upper_CIR = quantile(CIR, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+# Compare the CIR and 95%CI at 360 days
+km_weights1_check <- unw_360 %>%
+  select(analysis_group,
+         CIR_standard = CIR,
+         CI_low_standard = lower_CIR,
+         CI_high_standard = upper_CIR) %>%
+  left_join(
+    get_cir_360(km_test_cir %>% left_join(km_test_bootstrap_ci, by = c("analysis_group", "dayofobs"))) %>%
+      select(analysis_group,
+             CIR_weights1 = CIR_weights1,
+             CI_low_weights1_boot = lower_CIR,
+             CI_high_weights1_boot = upper_CIR),
+    by = "analysis_group"
+  ) %>%
+  mutate(across(-analysis_group, ~ 100 * .x))
+
+knitr::kable(km_weights1_check, digits = 1, align = "l",
+             caption = "CIR (%) at 360 days: standard K-M vs. weighted K-M with all weights = 1")
+
+```
+
+# Construct a forest plot for the CIRs and HRs
+
+```{r}
+
+#----------------------------
+# Forest plot
+#   - CIR table panel (no p value column)
+#   - HR in a separate panel on the right of the forest plot
+#   - left-pointing arrow under x-axis labelled "Higher PQ efficacy"
+#   - italic reinfection-adjustment notes under each row label
+#----------------------------
+
+# 360-day CIR lookup table
+cir_lookup_mod <- bind_rows(
+  unw_360 %>% mutate(Analysis = "Unweighted"),
+  wt_360  %>% mutate(Analysis = "Weighted")
+) %>%
+  mutate(
+    Trial = case_when(
+      str_detect(analysis_group, "^OPRA") ~ "OPRA",
+      str_detect(analysis_group, "^IE") ~ "IMPROV Ethiopia"
+    ),
+    arm = case_when(
+      str_detect(analysis_group, "No primaquine") ~ "NoPQ",
+      TRUE ~ "PQ"
+    ),
+    cir_label = sprintf("%.1f%% (%.1f–%.1f)", 100 * CIR, 100 * lower_CIR, 100 * upper_CIR)
+  ) %>%
+  select(Trial, Analysis, arm, cir_label) %>%
+  pivot_wider(names_from = arm, values_from = cir_label)
+
+
+#-----------------------------------
+# Table layout with reinfection-adjustment notes
+#-----------------------------------
+table_layout_mod <- tribble(
+  ~row_order, ~row_type,       ~trial,              ~analysis,      ~display_label,
+  1L,         "trial_header",  "OPRA",              NA,             NA,
+  2L,         "data",          "OPRA",              "Unweighted",   "Any P. vivax recurrence",
+  3L,         "data",          "OPRA",              "Weighted",     "Any P. vivax treatment failure",
+  4L,         "trial_header",  "IMPROV Ethiopia",   NA,             NA,
+  5L,         "data",          "IMPROV Ethiopia",   "Unweighted",   "Symptomatic P. vivax recurrence",
+  6L,         "data",          "IMPROV Ethiopia",   "Weighted",     "Symptomatic P. vivax treatment failure"
+) %>%
+  left_join(
+    cox_summary_table_final %>%
+      left_join(cir_lookup_mod, by = c("Trial", "Analysis")) %>%
+      mutate(
+        hr_ci = sprintf("%.2f (%.2f–%.2f)", HR, CI_low, CI_high),
+        no_pq = NoPQ,
+        pq = PQ,
+        pq_header = if_else(Trial == "OPRA", "Low-dose primaquine", "High-dose primaquine")
+      ),
+    by = c("trial" = "Trial", "analysis" = "Analysis")
+  ) %>%
+  mutate(
+    reinfection_note = case_when(
+      trial == "OPRA" & display_label == "Any P. vivax recurrence" ~ "Reinfection-unadjusted",
+      trial == "OPRA" & display_label == "Any P. vivax treatment failure" ~ "Reinfection-adjusted",
+      trial == "IMPROV Ethiopia" & display_label == "Symptomatic P. vivax recurrence" ~ "Reinfection-unadjusted",
+      trial == "IMPROV Ethiopia" & display_label == "Symptomatic P. vivax treatment failure" ~ "Reinfection-adjusted",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  arrange(row_order) %>%
+  select(row_order, row_type, trial, display_label, reinfection_note, no_pq, pq, pq_header, hr_ci)
+
+
+#-----------------------------------
+# Add y positions and rich-text labels
+#-----------------------------------
+table_layout2_mod <- table_layout_mod %>%
+  mutate(
+    y = case_when(
+      row_type == "trial_header" & trial == "OPRA" ~ 6,
+      row_type == "data" & trial == "OPRA" & display_label == "Any P. vivax recurrence" ~ 5,
+      row_type == "data" & trial == "OPRA" & display_label == "Any P. vivax treatment failure" ~ 4,
+      row_type == "trial_header" & trial == "IMPROV Ethiopia" ~ 3,
+      row_type == "data" & trial == "IMPROV Ethiopia" & display_label == "Symptomatic P. vivax recurrence" ~ 2,
+      row_type == "data" & trial == "IMPROV Ethiopia" & display_label == "Symptomatic P. vivax treatment failure" ~ 1
+    ),
+    no_pq_header = if_else(row_type == "trial_header", "No primaquine", NA_character_),
+    pq_header = case_when(
+      row_type == "trial_header" & trial == "OPRA" ~ "Low-dose primaquine",
+      row_type == "trial_header" & trial == "IMPROV Ethiopia" ~ "High-dose primaquine",
+      TRUE ~ NA_character_
+    ),
+    display_label_md = case_when(
+      row_type == "data" ~ paste0(
+        gsub("P\\. vivax", "<i>P. vivax</i>", display_label),
+        "<br><i>",
+        reinfection_note,
+        "</i>"
+      ),
+      TRUE ~ display_label
+    )
+  )
+
+
+#-----------------------------------
+# Table panel without p-value column
+#-----------------------------------
+table_panel_mod <- ggplot(table_layout2_mod) +
+  geom_text(
+    data = table_layout2_mod %>% filter(row_type == "trial_header"),
+    aes(x = 0.2, y = y, label = trial),
+    hjust = 0, fontface = "bold", size = 6.0
+  ) +
+  geom_text(
+    data = table_layout2_mod %>% filter(row_type == "trial_header"),
+    aes(x = 5.8, y = y, label = no_pq_header),
+    hjust = 0.5, fontface = "bold", size = 5.5
+  ) +
+  geom_text(
+    data = table_layout2_mod %>% filter(row_type == "trial_header"),
+    aes(x = 8.6, y = y, label = pq_header),
+    hjust = 0.5, fontface = "bold", size = 5.3
+  ) +
+  ggtext::geom_richtext(
+    data = table_layout2_mod %>% filter(row_type == "data"),
+    aes(x = 0.2, y = y, label = display_label_md),
+    hjust = 0,
+    fill = NA,
+    label.color = NA,
+    label.padding = unit(c(0, 0, 0, 0), "pt"),
+    label.margin = margin(0, 0, 0, 0),
+    size = 5.0
+  ) +
+  geom_text(
+    data = table_layout2_mod %>% filter(row_type == "data"),
+    aes(x = 5.8, y = y, label = no_pq),
+    hjust = 0.5, size = 5.0
+  ) +
+  geom_text(
+    data = table_layout2_mod %>% filter(row_type == "data"),
+    aes(x = 8.6, y = y, label = pq),
+    hjust = 0.5, size = 5.0
+  ) +
+  annotate(
+    "text", x = 7.2, y = 6.9,
+    label = "Cumulative incidence risk, % (95%CI)",
+    hjust = 0.5, fontface = "bold", size = 5.5
+  ) +
+  coord_cartesian(xlim = c(0, 10.0), ylim = c(0.5, 7.2), clip = "off") +
+  theme_void() +
+  theme(plot.margin = margin(10, 10, 10, 10))
+
+
+#-----------------------------------
+# Forest data
+#-----------------------------------
+forest_df_mod <- table_layout2_mod %>%
+  filter(row_type == "data") %>%
+  mutate(
+    Analysis = case_when(
+      display_label %in% c(
+        "Any P. vivax recurrence",
+        "Symptomatic P. vivax recurrence"
+      ) ~ "Unweighted",
+      TRUE ~ "Weighted"
+    )
+  ) %>%
+  left_join(
+    cox_summary_table_final %>%
+      select(Trial, Analysis, HR, CI_low, CI_high),
+    by = c("trial" = "Trial", "Analysis" = "Analysis")
+  ) %>%
+  mutate(
+    colour = case_when(
+      trial == "OPRA" ~ "#0072B2",
+      trial == "IMPROV Ethiopia" ~ "#006D5B"
+    ),
+  alpha = case_when(
+    Analysis == "Unweighted" ~ 0.55,
+    TRUE ~ 1
+    )
+  )
+
+
+#-----------------------------------
+# Forest plot
+#-----------------------------------
+forest_plot_mod <- ggplot(forest_df_mod, aes(x = HR, y = y)) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    linewidth = 0.4,
+    colour = "grey55"
+  ) +
+  geom_segment(
+    aes(
+      x = CI_low,
+      xend = CI_high,
+      yend = y,
+      colour = colour,
+      alpha = alpha
+    ),
+    linewidth = 0.8,
+    linetype = "solid"
+  ) +
+  geom_point(
+    aes(
+      colour = colour,
+      alpha = alpha
+    ),
+    shape = 16,
+    size = 2.8
+  ) +
+  scale_colour_identity() +
+  scale_alpha_identity() +
+  scale_x_log10(
+    breaks = c(0.01, 0.03, 0.1, 0.3, 1),
+    labels = c("0.01", "0.03", "0.1", "0.3", "1")
+  ) +
+  coord_cartesian(
+    xlim = c(0.01, 1.2),
+    ylim = c(0.5, 7.2),
+    clip = "off"
+  ) +
+  labs(
+    x = "Hazard ratio",
+    y = NULL
+  ) +
+  theme_classic(base_size = 18) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_blank(),
+    axis.line.y = element_blank(),
+    panel.border = element_blank(),
+    plot.margin = margin(10, 10, 4, 0)
+  )
+
+
+#-----------------------------------
+# HR (95%CI) text panel
+#-----------------------------------
+hr_text_panel_mod <- ggplot(
+  table_layout2_mod %>% filter(row_type == "data")
+) +
+  geom_text(
+    aes(x = 0.5, y = y, label = hr_ci),
+    hjust = 0.5,
+    size = 5.0
+  ) +
+  annotate(
+    "text",
+    x = 0.5,
+    y = 6.9,
+    label = "HR (95%CI)",
+    fontface = "bold",
+    size = 5.5
+  ) +
+  coord_cartesian(
+    xlim = c(0, 1),
+    ylim = c(0.5, 7.2),
+    clip = "off"
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(10, 10, 4, 10)
+  )
+
+
+#-----------------------------------
+# Top row: table + forest + HR
+#-----------------------------------
+top_row_mod <- table_panel_mod + forest_plot_mod + hr_text_panel_mod +
+  patchwork::plot_layout(widths = c(5.5, 2.6, 1.8))
+
+
+#-----------------------------------
+# Arrow panel, intended to sit only under the forest column
+#-----------------------------------
+arrow_panel_mod <- ggplot() +
+  annotate(
+    "segment",
+    x = 0.75, xend = 0.08,
+    y = 0.65, yend = 0.65,
+    arrow = arrow(length = unit(3.5, "mm"), type = "closed"),
+    linewidth = 0.6
+  ) +
+  annotate(
+    "text",
+    x = 0.33, y = 0.35,
+    label = "Higher PQ efficacy",
+    hjust = 0.5,
+    fontface = "italic",
+    size = 5.0
+  ) +
+  scale_x_log10(
+    limits = c(0.01, 1.2),
+    breaks = c(0.01, 0.03, 0.1, 0.3, 1),
+    labels = c("0.01", "0.03", "0.1", "0.3", "1")
+  ) +
+  coord_cartesian(xlim = c(0.01, 1.2), ylim = c(0, 1), clip = "off") +
+  theme_void() +
+  theme(plot.margin = margin(0, 0, 0, 0))
+
+
+#-----------------------------------
+# Bottom row: spacer + arrow + spacer
+#   so the arrow is under forest only
+#-----------------------------------
+bottom_row_mod <- patchwork::plot_spacer() +
+  arrow_panel_mod +
+  patchwork::plot_spacer() +
+  patchwork::plot_layout(widths = c(5.5, 2.6, 1.8))
+
+
+#-----------------------------------
+# Final figure
+#-----------------------------------
+combined_plot_mod <- top_row_mod / bottom_row_mod +
+  patchwork::plot_layout(heights = c(1, 0.16))
+
+combined_plot_mod
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_forest_plot.png", plot = combined_plot_mod, width = 18, height = 8, dpi = 300, bg = "white")
+
+```
+
+# Estimate the no. of treatment failures and reinfections among first recurrences in each analysis group per trial
+
+```{r}
+
+### OPRA
+
+OPRA_dat %>%
+  group_by(analysis_group) %>%
+  summarise(
+    n = n(),
+    sum_final_failure_prob = sum(final_prob_failure, na.rm = TRUE),
+    mean_final_failure_prob = mean(final_prob_failure, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Estimate the no. of reinfections by subtracting the sum of the final_failure_prob from the no. of recurrences (sum of "event") per analysis group
+OPRA_dat %>%
+  group_by(analysis_group) %>%
+  summarise(
+    n_recurrences = sum(event, na.rm = TRUE),
+    expected_failures = sum(final_prob_failure, na.rm = TRUE),
+    expected_reinfections = n_recurrences - expected_failures,
+    .groups = "drop"
+  )
+
+
+### IE
+
+IE_dat %>%
+  group_by(analysis_group) %>%
+  summarise(
+    n = n(),
+    sum_final_failure_prob = sum(final_prob_failure, na.rm = TRUE),
+    mean_final_failure_prob = mean(final_prob_failure, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Estimate the no. of reinfections by subtracting the sum of the final_failure_prob from the no. of recurrences (sum of "event") per analysis group
+IE_dat %>%
+  group_by(analysis_group) %>%
+  summarise(
+    n_recurrences = sum(event, na.rm = TRUE),
+    expected_failures = sum(final_prob_failure, na.rm = TRUE),
+    expected_reinfections = n_recurrences - expected_failures,
+    .groups = "drop"
+  )
+
+```

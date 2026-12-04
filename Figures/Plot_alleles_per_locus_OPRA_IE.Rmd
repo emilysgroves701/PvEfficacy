@@ -1,0 +1,241 @@
+---
+title: "Plot_alleles_per_locus"
+author: "Emily Groves"
+date: "2026-07-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Aim of Rmd file:
+#   - plot the number of distinct alleles observed at each microhaplotype locus
+#   - (just alleles that passed bioinformatics filtering)
+#   - stratified by OPRA, IE Arba Minch, and IE Metahara
+#   - include all day0 infections included to estimate PAFs, plus the rec1s of the day0-rec1 pairs used in the analysis (pre-exclusion of the ones too computationally complex for Pv3Rs)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+
+
+### Load relevant microhap data
+
+# OPRA_day0
+load('../RData/Genetic_data/OPRA_day0.RData')
+OPRA_day0 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 360 samples
+
+# OPRA_day0_rec1
+load('../RData/Genetic_data/OPRA_day0_rec1.RData')
+OPRA_day0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 266 samples
+
+# IE_AM_day0
+load('../RData/Genetic_data/IE_AM_day0.RData')
+IE_AM_day0 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 361 samples
+
+# IE_AM_day0_rec1
+load('../RData/Genetic_data/IE_AM_day0_rec1.RData')
+IE_AM_day0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 134 samples
+
+# IE_MH_day0
+load('../RData/Genetic_data/IE_MH_day0.RData')
+IE_MH_day0 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 71 samples
+
+# IE_MH_day0_rec1
+load('../RData/Genetic_data/IE_MH_day0_rec1.RData')
+IE_MH_day0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 4 samples
+
+```
+
+# Create just rec1 datasets and then join all day0s with those rec1s in one unifying dataset
+
+```{r}
+
+### OPRA
+
+# Create dataset of just rec1 microhap data
+OPRA_rec1 <- OPRA_day0_rec1 %>%
+  filter(dayofobs != 0)
+
+OPRA_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 133 rec1 samples
+
+# Join day0 and rec1 data (ensures no day0 duplicates)
+OPRA_allday0_rec1 <- bind_rows(OPRA_day0, OPRA_rec1)
+OPRA_allday0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 493 samples = 360+133
+
+
+### IE_AM
+
+# Create dataset of just rec1 microhap data
+IE_AM_rec1 <- IE_AM_day0_rec1 %>%
+  filter(dayofobs != 0)
+
+IE_AM_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 67 rec1 samples
+
+# Join day0 and rec1 data (ensures no day0 duplicates)
+IE_AM_allday0_rec1 <- bind_rows(IE_AM_day0, IE_AM_rec1)
+IE_AM_allday0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 428 samples = 361+67
+
+
+### IE_MH
+
+# Create dataset of just rec1 microhap data
+IE_MH_rec1 <- IE_MH_day0_rec1 %>%
+  filter(dayofobs != 0)
+
+IE_MH_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 2 rec1 samples
+
+# Join day0 and rec1 data (ensures no day0 duplicates)
+IE_MH_allday0_rec1 <- bind_rows(IE_MH_day0, IE_MH_rec1)
+IE_MH_allday0_rec1 %>%
+  summarise(n_samples = n_distinct(sample_id)) # 73 samples = 71+2
+
+
+```
+
+# Put the three datasets into one long table with a study label, then count distinct allele_new within each locus_new and study
+
+```{r}
+
+OPRA_allday0_rec1 <- OPRA_allday0_rec1 %>%
+  mutate(study_group = "OPRA")
+
+IE_AM_allday0_rec1 <- IE_AM_allday0_rec1 %>%
+  mutate(study_group = "IE_AM")
+
+IE_MH_allday0_rec1 <- IE_MH_allday0_rec1 %>%
+  mutate(study_group = "IE_MH")
+
+allele_counts <- bind_rows(
+  OPRA_allday0_rec1,
+  IE_AM_allday0_rec1,
+  IE_MH_allday0_rec1
+) %>%
+  group_by(study_group, locus_new) %>%
+  summarise(
+    n_distinct_alleles = n_distinct(allele_new),
+    .groups = "drop"
+  )
+
+```
+
+# Plot no. distinct alleles per locus by study grouping (OPRA, IE_AM, and IE_MH)
+
+```{r}
+
+fill_cols <- c(
+  "OPRA"  = scales::alpha("#CB181D", 0.80),
+  "IE_AM" = scales::alpha("#E69F00", 0.80),
+  "IE_MH" = scales::alpha("#56B4E9", 0.80)
+)
+
+plot_OPRA_IEAM_IEMH_alleles_per_locus <-
+  ggplot(
+    allele_counts,
+    aes(
+      x = factor(locus_new),
+      y = n_distinct_alleles,
+      fill = factor(study_group, levels = c("OPRA", "IE_AM", "IE_MH"))
+    )
+  ) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7,
+    colour = "black"
+  ) +
+  scale_fill_manual(
+    values = fill_cols,
+    breaks = c("OPRA", "IE_AM", "IE_MH"),
+    labels = c("OPRA", "IE Arba Minch", "IE Metahara"),
+    name = "Study +/- site"
+  ) +
+  labs(
+    x = "Microhaplotype marker",
+    y = "Number of distinct alleles"
+  ) +
+  theme_minimal(base_size = 18) +
+theme(
+  axis.title = element_text(size = 20),
+  axis.text.x = element_text(size = 14, angle = 90, vjust = 0.5, hjust = 1),
+  axis.text.y = element_text(size = 16),
+  legend.title = element_text(size = 18),
+  legend.text = element_text(size = 18),
+
+  legend.position = "inside",
+  legend.position.inside = c(0.98, 0.98),
+  legend.justification = c(1, 1),
+
+  legend.background = element_rect(
+    fill = scales::alpha("white", 0.8),
+    colour = "grey70"
+  ),
+  legend.key = element_rect(fill = "white", colour = NA)
+)
+
+plot_OPRA_IEAM_IEMH_alleles_per_locus
+
+# Save plot
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IEAM_IEMH_alleles_per_locus.png", plot = plot_OPRA_IEAM_IEMH_alleles_per_locus, width = 25, height = 10, dpi = 300, bg = "white")
+
+```
+
+# Summary statistics
+
+```{r}
+
+# By study group
+allele_counts %>%
+  group_by(study_group) %>%
+  summarise(
+    mean = mean(n_distinct_alleles),
+    sd = sd(n_distinct_alleles),
+    median = median(n_distinct_alleles),
+    q1 = quantile(n_distinct_alleles, 0.25),
+    q3 = quantile(n_distinct_alleles, 0.75),
+    min = min(n_distinct_alleles),
+    max = max(n_distinct_alleles)
+  )
+
+# Overall
+allele_counts %>%
+  summarise(
+    mean = mean(n_distinct_alleles),
+    sd = sd(n_distinct_alleles),
+    median = median(n_distinct_alleles),
+    IQR = IQR(n_distinct_alleles),
+    min = min(n_distinct_alleles),
+    max = max(n_distinct_alleles)
+  )
+
+```

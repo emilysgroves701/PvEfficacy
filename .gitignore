@@ -1,0 +1,67 @@
+# ---------------------------------------------------------------------------
+# PvEfficacy is CODE ONLY. Individual participant data are not open access
+# (see README.md, "Data availability").
+#
+# This file uses a WHITELIST: everything is ignored by default and only code
+# and documentation file types are allowed. Do not add exceptions for data,
+# model fits, knitted outputs or figures.
+# ---------------------------------------------------------------------------
+
+# 1. Ignore everything
+*
+
+# 2. Allow git to look inside folders (folders themselves are never committed)
+!*/
+
+# 3. Allow analysis code
+!*.R
+!*.Rmd
+!*.stan
+
+# 4. Allow repository documentation and metadata
+!/README.md
+!/LICENSE
+!/.gitignore
+!/.gitattributes
+!/Data/README.md
+
+# 5. Allow HPC job scripts used for the Pv3Rs false-failure analysis
+!/Genetic_Data_Analysis/**/SBATCH*.txt
+
+# 6. Allow empty-folder placeholders so output folders exist after cloning
+!.gitkeep
+
+# ---------------------------------------------------------------------------
+# Belt and braces: re-ignore anything that could hold data or outputs, even if
+# a pattern above would otherwise allow it.
+# ---------------------------------------------------------------------------
+*.RData
+*.Rdata
+*.rdata
+*.rda
+*.rds
+*.dta
+*.csv
+*.tsv
+*.xls
+*.xlsx
+*.sav
+*.feather
+*.parquet
+*.fasta
+*.fastq
+*.fq
+*.bam
+*.vcf
+*.html
+*.pdf
+*.png
+*.svg
+*.docx
+*.pptx
+*_cache/
+*_files/
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store

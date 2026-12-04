@@ -1,0 +1,347 @@
+---
+title: "Pv3Rs_maxima_cumnMOI9"
+author: "Emily Groves - adapted from original script by Aimee Taylor"
+date: "2026-08-13"
+output: html_document
+---
+
+### Recommend running this RMarkdown file on a high-performance computer - the final computation for the nMOI combination 111111111 is very expensive and responsible for most of the run time of ~10 hours
+
+# Calculate the maximum theoretically possible P(reinfection) and P(relapse) under Pv3Rs for each different nMOI combination across infections
+#   - for infections with a cumulative nMOI <=9
+#   - the prior on C (recrudescence) is always 0 - only relapse and reinfection are possible
+#   - used Aimee's script as a base to work off
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+
+```
+
+```{r}
+
+################################################################################
+# Script to generate maximum probabilities for MOI vectors summing to at-most
+# nine assuming recurrence states are L and I only (C prior = 0).
+################################################################################
+
+rm(list = ls())
+
+# Generate all MOI combinations given a single recurrence
+# Cumulative naive MOI <= 9
+y <- gtools::permutations(n = 8, r = 2, repeats.allowed = T) # generate all possible two-episode MOI vectors up to MOI=8 for a single infection
+z <- y[rowSums(y) <= 9, ] # remove vectors with cumulative nMOI>9
+
+# Make into a list
+# Also include all monoclonal configurations given two or more recurrences
+all_MOIs <- c(
+  lapply(1:nrow(z), function(i) z[i,]),
+  sapply(3:9, function(x) rep(1, x), simplify = F)
+)
+
+# Function to get size of largest sibling clique (to do with half-sibling misspecification)
+get_max_clique_size <- function(RG, intra_edges) {
+  all_edges <- igraph::as_ids(igraph::E(RG))
+  inter_edges <- setdiff(all_edges, intra_edges)
+
+  if (length(inter_edges) > 0) {
+    RG_intra <- igraph::delete_edges(RG, inter_edges)
+  } else {
+    RG_intra <- RG
+  }
+
+  return(igraph::clique_num(RG_intra))
+}
+
+tictoc::tic() # start a timer
+
+maxima <- sapply(all_MOIs, function(MOIs){
+
+  #=============================================================================
+  # Get requisite information for maximum probability computation
+  #=============================================================================
+
+  gs <- paste0("g", 1:sum(MOIs)) # genotype names (graph vertices)
+  ts <- 1:length(MOIs) # episode indices
+  ts_per_gs <- rep(ts, MOIs) # episode index of each genotype
+  gs_per_ts <- split(gs, ts_per_gs) # genotypes grouped by episode
+
+  # Get all intra_edges by first creating block diag. matrix
+  mat <- Matrix::bdiag(
+    lapply(MOIs, function(x) matrix(1, ncol = x, nrow = x))
+  )
+
+  colnames(mat) <- gs
+  rownames(mat) <- gs
+
+  graph <- igraph::graph_from_adjacency_matrix(
+    mat,
+    diag = F,
+    mode = "undirected"
+  )
+
+  intra_edges <- igraph::as_ids(igraph::E(graph))
+
+  RGs <- enumerate_RGs(MOIs) # Get graphs
+
+  CIL_gvn_RGs <- sapply(
+    RGs,
+    Pv3Rs:::compatible_rstrs,
+    gs_per_ts
+  ) # compatible states
+
+  states <- unique(unlist(CIL_gvn_RGs))
+
+  # Since C prior = 0, only states with L or I as the first recurrence
+  # are relevant to the posterior calculation.
+  states_LI_1st <- states[
+    do.call(rbind, strsplit(states, split = ""))[, 1] %in% c("L", "I")
+  ]
+
+  states_L_1st <- states[
+    do.call(rbind, strsplit(states, split = ""))[, 1] == "L"
+  ]
+
+  states_I_1st <- states[
+    do.call(rbind, strsplit(states, split = ""))[, 1] == "I"
+  ]
+
+  # Determine which RGs are compatible with L or I for the first recurrence
+  if (all(ts < 3)) {
+
+    RGs_L_log <- sapply(
+      CIL_gvn_RGs,
+      function(x) "L" %in% x
+    )
+
+    RGs_I_log <- sapply(
+      CIL_gvn_RGs,
+      function(x) "I" %in% x
+    )
+
+  } else {
+
+    First_LI_gvn_RGs <- sapply(CIL_gvn_RGs, function(x) {
+      do.call(rbind, strsplit(x, split = ""))[, 1]
+    })
+
+    RGs_L_log <- sapply(
+      First_LI_gvn_RGs,
+      function(x) "L" %in% x
+    )
+
+    RGs_I_log <- sapply(
+      First_LI_gvn_RGs,
+      function(x) "I" %in% x
+    )
+  }
+
+  # Get the size of the largest intra-episode sibling clique per graph
+  max_clique_sizes <- sapply(
+    RGs,
+    get_max_clique_size,
+    intra_edges = intra_edges
+  )
+
+  # Keep only graphs with at most sibling pairs
+  keep_log <- max_clique_sizes < 3
+
+  # Count all RGs
+  RGs_with <- 1:length(RGs)
+
+  # Count all RGs with at most sibling pairs
+  RGs_wout <- which(keep_log)
+
+  # Repeat for RGs compatible with L and I for first recurrence
+  RGs_L_with <- which(RGs_L_log)
+  RGs_I_with <- which(RGs_I_log)
+
+  RGs_L_wout <- which(RGs_L_log & keep_log)
+  RGs_I_wout <- which(RGs_I_log & keep_log)
+
+  # Count RGs for different states
+  RGs_gvn_LI <- sapply(
+    states_LI_1st,
+    function(s) which(
+      sapply(CIL_gvn_RGs, function(x) s %in% x)
+    ),
+    simplify = F
+  )
+
+  # For each state, retain only RGs compatible with L or I for the first
+  # recurrence
+  RGsL_gvn_LI <- sapply(
+    RGs_gvn_LI,
+    function(x) intersect(x, RGs_L_with),
+    simplify = F
+  )
+
+  RGsI_gvn_LI <- sapply(
+    RGs_gvn_LI,
+    function(x) intersect(x, RGs_I_with),
+    simplify = F
+  )
+
+  # ADJUSTMENT:
+  # For the "wout" calculation, both the numerator AND denominator must
+  # come from the graph space after excluding graphs with intra-episode
+  # sibling cliques >= 3.
+  #
+  # Previously, the numerator was restricted but the denominator still used
+  # the full graph space, which mixes two different graph spaces.
+  RGs_gvn_LI_wout <- lapply(
+    RGs_gvn_LI,
+    function(x) intersect(x, RGs_wout)
+  )
+
+  RGsL_gvn_LI_wout <- sapply(
+    RGs_gvn_LI_wout,
+    function(x) intersect(x, RGs_L_wout),
+    simplify = F
+  )
+
+  RGsI_gvn_LI_wout <- sapply(
+    RGs_gvn_LI_wout,
+    function(x) intersect(x, RGs_I_wout),
+    simplify = F
+  )
+
+  #=============================================================================
+  # Compute theoretical maximum probabilities
+  #=============================================================================
+
+  #--------------------------------------------------------------------------
+  # L probability
+  #--------------------------------------------------------------------------
+
+  if (sum(RGs_L_log) == 0) {
+
+    L_with <- 0
+    L_wout <- 0
+
+  } else {
+
+    # Compute vectors of un-normalised graph space ratios
+    s_with_un <- sapply(
+      RGsL_gvn_LI,
+      length
+    ) / sapply(
+      RGs_gvn_LI,
+      length
+    )
+
+    # ADJUSTMENT:
+    # For wout, divide the number of L-compatible graphs by the total number
+    # of graphs remaining after the sibling-clique exclusion, rather than by
+    # the number of graphs in the original unrestricted graph space.
+    s_wout_un <- sapply(
+      RGsL_gvn_LI_wout,
+      length
+    ) / sapply(
+      RGs_gvn_LI_wout,
+      length
+    )
+
+    # Since C has prior = 0, only L and I states contribute.
+    # Normalise over L/I states, then marginalise over states whose first
+    # recurrence is L.
+
+    L_with <- sum(
+      (s_with_un / sum(s_with_un))[states_L_1st]
+    )
+
+    # ADJUSTMENT:
+    # Normalise using the corrected wout graph-space ratios.
+    L_wout <- sum(
+      (s_wout_un / sum(s_wout_un))[states_L_1st]
+    )
+  }
+
+  #--------------------------------------------------------------------------
+  # I probability
+  #--------------------------------------------------------------------------
+
+  if (sum(RGs_I_log) == 0) {
+
+    I_with <- 0
+    I_wout <- 0
+
+  } else {
+
+    # Compute vectors of un-normalised graph space ratios
+    s_with_un <- sapply(
+      RGsI_gvn_LI,
+      length
+    ) / sapply(
+      RGs_gvn_LI,
+      length
+    )
+
+    # ADJUSTMENT:
+    # As above, both numerator and denominator are now based on the
+    # sibling-clique-excluded graph space.
+    s_wout_un <- sapply(
+      RGsI_gvn_LI_wout,
+      length
+    ) / sapply(
+      RGs_gvn_LI_wout,
+      length
+    )
+
+    # Normalise over L/I states, then marginalise over states whose first
+    # recurrence is I.
+
+    I_with <- sum(
+      (s_with_un / sum(s_with_un))[states_I_1st]
+    )
+
+    # ADJUSTMENT:
+    # Normalise using the corrected wout graph-space ratios.
+    I_wout <- sum(
+      (s_wout_un / sum(s_wout_un))[states_I_1st]
+    )
+  }
+
+  # Return probabilities
+  return(c(
+    L_with = L_with,
+    L_wout = L_wout,
+    I_with = I_with,
+    I_wout = I_wout
+  ))
+})
+
+tictoc::toc()
+
+# Name by MOIs
+colnames(maxima) <- sapply(
+  all_MOIs,
+  function(x) paste(x, collapse = "")
+)
+
+# Save (this is the file loaded by the genetic data analysis scripts)
+save(
+  maxima,
+  file = "../RData/Genetic_data/maxima_cumnMOI9.RData"
+)
+
+```
+

@@ -1,0 +1,491 @@
+---
+title: "TTE_prior_to_posterior_plots"
+author: "Emily Groves"
+date: "2026-09-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the relevant data
+
+```{r}
+
+# Load TTE model posterior parameter estimates
+load("../RData/TimingModel_OPRA/OPRA_firstevent_posterior_parameter_estimates_new3.RData")
+load("../RData/TimingModel_IE/IE_firstevent_posterior_parameter_estimates_new3.RData")
+
+```
+
+### Specify the prior distributions used
+
+# OPRA
+
+```{r}
+
+#-----------------------------------------------------------
+# Prior distributions for OPRA TTE model parameters
+#-----------------------------------------------------------
+
+# 1) logit_p ~ Normal(1, 1)
+OPRA_prior_logit_p <- list(
+  density = function(x) dnorm(x, mean = 1, sd = 1),
+  median = 1
+)
+
+# 2) PQ_effect ~ Normal(-2, 1)
+OPRA_prior_PQ_effect <- list(
+  density = function(x) dnorm(x, mean = -2, sd = 1),
+  median = -2
+)
+
+# 3) logit_EarlyL ~ Normal(0, 1)
+OPRA_prior_logit_EarlyL <- list(
+  density = function(x) dnorm(x, mean = 0, sd = 1),
+  median = 0
+)
+
+# 4) inv_lambda ~ Normal(2190, 931), truncated at 0
+OPRA_prior_inv_lambda <- list(
+  density = function(x) {
+    dnorm(x, mean = 2190, sd = 931) /
+      (1 - pnorm(0, mean = 2190, sd = 931)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 2190, sd = 931) +
+      0.5 * (1 - pnorm(0, mean = 2190, sd = 931)),
+    mean = 2190,
+    sd = 931
+  )
+)
+
+# 5) inv_gamma ~ Normal(270, 90), truncated at 0
+OPRA_prior_inv_gamma <- list(
+  density = function(x) {
+    dnorm(x, mean = 270, sd = 90) /
+      (1 - pnorm(0, mean = 270, sd = 90)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 270, sd = 90) +
+      0.5 * (1 - pnorm(0, mean = 270, sd = 90)),
+    mean = 270,
+    sd = 90
+  )
+)
+
+# 6) schiz_shape ~ Normal(5, 1), truncated at 0
+OPRA_prior_schiz_shape <- list(
+  density = function(x) {
+    dnorm(x, mean = 5, sd = 1) /
+      (1 - pnorm(0, mean = 5, sd = 1)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 5, sd = 1) +
+      0.5 * (1 - pnorm(0, mean = 5, sd = 1)),
+    mean = 5,
+    sd = 1
+  )
+)
+
+# 7) schiz_scale ~ Normal(45, 10), truncated at 0
+OPRA_prior_schiz_scale <- list(
+  density = function(x) {
+    dnorm(x, mean = 45, sd = 10) /
+      (1 - pnorm(0, mean = 45, sd = 10)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 45, sd = 10) +
+      0.5 * (1 - pnorm(0, mean = 45, sd = 10)),
+    mean = 45,
+    sd = 10
+  )
+)
+
+
+```
+
+# IE
+
+```{r}
+
+#-----------------------------------------------------------
+# Prior distributions for IE TTE model parameters
+#-----------------------------------------------------------
+
+# 1) logit_p ~ Normal(1, 1)
+IE_prior_logit_p <- list(
+  density = function(x) dnorm(x, mean = 1, sd = 1),
+  median = 1
+)
+
+# 2) PQ_effect ~ Normal(-3, 1)
+IE_prior_PQ_effect <- list(
+  density = function(x) dnorm(x, mean = -3, sd = 1),
+  median = -3
+)
+
+# 3) logit_EarlyL ~ Normal(0, 1)
+IE_prior_logit_EarlyL <- list(
+  density = function(x) dnorm(x, mean = 0, sd = 1),
+  median = 0
+)
+
+# 4) inv_lambda ~ Normal(2190, 931), truncated at 0
+IE_prior_inv_lambda <- list(
+  density = function(x) {
+    dnorm(x, mean = 2190, sd = 931) /
+      (1 - pnorm(0, mean = 2190, sd = 931)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 2190, sd = 931) +
+      0.5 * (1 - pnorm(0, mean = 2190, sd = 931)),
+    mean = 2190,
+    sd = 931
+  )
+)
+
+# 5) inv_gamma ~ Normal(270, 90), truncated at 0
+IE_prior_inv_gamma <- list(
+  density = function(x) {
+    dnorm(x, mean = 270, sd = 90) /
+      (1 - pnorm(0, mean = 270, sd = 90)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 270, sd = 90) +
+      0.5 * (1 - pnorm(0, mean = 270, sd = 90)),
+    mean = 270,
+    sd = 90
+  )
+)
+
+# 6) schiz_shape ~ Normal(5, 1), truncated at 0
+IE_prior_schiz_shape <- list(
+  density = function(x) {
+    dnorm(x, mean = 5, sd = 1) /
+      (1 - pnorm(0, mean = 5, sd = 1)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 5, sd = 1) +
+      0.5 * (1 - pnorm(0, mean = 5, sd = 1)),
+    mean = 5,
+    sd = 1
+  )
+)
+
+# 7) schiz_scale ~ Normal(45, 10), truncated at 0
+IE_prior_schiz_scale <- list(
+  density = function(x) {
+    dnorm(x, mean = 45, sd = 10) /
+      (1 - pnorm(0, mean = 45, sd = 10)) *
+      (x > 0)
+  },
+  median = qnorm(
+    pnorm(0, mean = 45, sd = 10) +
+      0.5 * (1 - pnorm(0, mean = 45, sd = 10)),
+    mean = 45,
+    sd = 10
+  )
+)
+
+```
+
+# Re-usable plotting function for the prior to posterior plots
+
+```{r}
+
+#-----------------------------------------------------------
+# Reusable prior-to-posterior plotting function
+#-----------------------------------------------------------
+# - Grey histogram = posterior distribution
+# - Solid black line = prior distribution
+# - Dashed black vertical line = prior median
+# - Solid blue vertical line = posterior median
+#-----------------------------------------------------------
+
+plot_param_with_prior <- function(post_vec,
+                                  prior_density_fun,
+                                  prior_median,
+                                  main = "",
+                                  breaks = 30,
+                                  prior_col = "black",
+                                  post_med_col = "blue",
+                                  prior_med_lty = 2,
+                                  prior_lwd = 2,
+                                  post_lwd = 2) {
+
+  # Posterior histogram
+  hist(
+    post_vec,
+    freq = FALSE,
+    main = main,
+    xlab = "",
+    ylab = "",
+    yaxt = "n",
+    col = "grey",
+    breaks = breaks
+  )
+
+  # x-range for drawing prior density
+  xs <- seq(
+    min(post_vec, na.rm = TRUE) - 1,
+    max(post_vec, na.rm = TRUE) + 1,
+    length.out = 400
+  )
+
+  # Prior density
+  py <- prior_density_fun(xs)
+
+  lines(
+    xs,
+    py,
+    col = prior_col,
+    lwd = prior_lwd
+  )
+
+  # Prior median
+  abline(
+    v = prior_median,
+    col = prior_col,
+    lty = prior_med_lty,
+    lwd = prior_lwd
+  )
+
+  # Posterior median
+  post_median <- median(post_vec, na.rm = TRUE)
+
+  abline(
+    v = post_median,
+    col = post_med_col,
+    lwd = post_lwd
+  )
+
+  invisible(
+    list(
+      prior_median = prior_median,
+      posterior_median = post_median
+    )
+  )
+}
+
+```
+
+# Prior-to-posterior parameter plots
+
+```{r priorposterior-OPRA-IE, echo=FALSE, fig.width=12, fig.height=20, fig.align='center'}
+
+png(
+  filename = "../Figures/Saved figures as PNG files/TTE_prior_to_posterior.png",
+  width = 12,
+  height = 20,
+  units = "in",
+  res = 300
+)
+
+# Plot all prior-to-posterior plots
+# OPRA on the left, IE on the right
+
+#-----------------------------------------------------------
+# 7 rows x 2 columns
+#-----------------------------------------------------------
+
+op <- par(
+  mfrow = c(7, 2),
+  mar = c(3.5, 2, 3.5, 1),
+  oma = c(0, 0, 3, 0),
+  cex.axis = 1.5,
+  cex.main = 1.8
+)
+on.exit(par(op))
+
+
+#===========================================================
+# 1. logit(p)
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$logit_p,
+  prior_density_fun = OPRA_prior_logit_p$density,
+  prior_median = OPRA_prior_logit_p$median,
+  main = "logit(p)"
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$logit_p,
+  prior_density_fun = IE_prior_logit_p$density,
+  prior_median = IE_prior_logit_p$median,
+  main = "logit(p)"
+)
+
+
+#===========================================================
+# 2. delta
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$PQ_effect,
+  prior_density_fun = OPRA_prior_PQ_effect$density,
+  prior_median = OPRA_prior_PQ_effect$median,
+  main = expression(delta)
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$PQ_effect,
+  prior_density_fun = IE_prior_PQ_effect$density,
+  prior_median = IE_prior_PQ_effect$median,
+  main = expression(delta)
+)
+
+
+#===========================================================
+# 3. logit(q)
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$logit_EarlyL,
+  prior_density_fun = OPRA_prior_logit_EarlyL$density,
+  prior_median = OPRA_prior_logit_EarlyL$median,
+  main = "logit(q)"
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$logit_EarlyL,
+  prior_density_fun = IE_prior_logit_EarlyL$density,
+  prior_median = IE_prior_logit_EarlyL$median,
+  main = "logit(q)"
+)
+
+
+#===========================================================
+# 4. 1/lambda
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$inv_lambda,
+  prior_density_fun = OPRA_prior_inv_lambda$density,
+  prior_median = OPRA_prior_inv_lambda$median,
+  main = expression(1/lambda)
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$inv_lambda,
+  prior_density_fun = IE_prior_inv_lambda$density,
+  prior_median = IE_prior_inv_lambda$median,
+  main = expression(1/lambda)
+)
+
+
+#===========================================================
+# 5. 1/gamma
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$inv_gamma,
+  prior_density_fun = OPRA_prior_inv_gamma$density,
+  prior_median = OPRA_prior_inv_gamma$median,
+  main = expression(1/gamma)
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$inv_gamma,
+  prior_density_fun = IE_prior_inv_gamma$density,
+  prior_median = IE_prior_inv_gamma$median,
+  main = expression(1/gamma)
+)
+
+
+#===========================================================
+# 6. k
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$schiz_shape,
+  prior_density_fun = OPRA_prior_schiz_shape$density,
+  prior_median = OPRA_prior_schiz_shape$median,
+  main = expression(k)
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$schiz_shape,
+  prior_density_fun = IE_prior_schiz_shape$density,
+  prior_median = IE_prior_schiz_shape$median,
+  main = expression(k)
+)
+
+
+#===========================================================
+# 7. mu
+#===========================================================
+
+plot_param_with_prior(
+  post_vec = OPRA_firstevent_posterior_parameter_estimates$schiz_scale,
+  prior_density_fun = OPRA_prior_schiz_scale$density,
+  prior_median = OPRA_prior_schiz_scale$median,
+  main = expression(mu)
+)
+
+plot_param_with_prior(
+  post_vec = IE_firstevent_posterior_parameter_estimates$schiz_scale,
+  prior_density_fun = IE_prior_schiz_scale$density,
+  prior_median = IE_prior_schiz_scale$median,
+  main = expression(mu)
+)
+
+
+# Overall column headings
+mtext(
+  "OPRA",
+  side = 3,
+  outer = TRUE,
+  at = 0.25,
+  line = 1,
+  font = 2,
+  cex = 1.3
+)
+
+mtext(
+  "IMPROV Ethiopia",
+  side = 3,
+  outer = TRUE,
+  at = 0.75,
+  line = 1,
+  font = 2,
+  cex = 1.3
+)
+
+dev.off()
+
+```

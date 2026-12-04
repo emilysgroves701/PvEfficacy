@@ -1,0 +1,272 @@
+---
+title: "OPRA_IE_firstevent_mean_P(failure)"
+author: "Emily Groves"
+date: "2026-10-28"
+output: html_document
+---
+
+### In this Rmd file we calculate, by trial and treatment group, among first Pv recurrences:
+###   - mean TTE P(failure)
+###   - mean Pv3Rs P(failure) - for just first recs with a Pv3Rs output
+###   - mean TTE-Pv3Rs P(failure) - for just first recs with a complete TTE-Pv3Rs output
+###   - mean TTE-Pv3Rs P(failure) - where we take TTE P(failure) if a complete TTE-Pv3Rs P(failure) is missing
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+
+```
+
+# Load the data
+
+```{r}
+
+# OPRA first event analysis
+load("../RData/Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods.RData")
+
+# IE first event analysis
+load("../RData/Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods.RData")
+
+# Possible cases of Pv3Rs half-sibling misspecification
+load("../RData/Genetic_data/Pv3Rs_IBD_poss_misspec.RData")
+
+# Possible cases of TTE-Pv3Rs half-sibling misspecification
+load("../RData/Genetic_data/TTEPv3Rs_IBD_poss_misspec.RData")
+
+```
+
+# TTE mean P(failure)
+
+```{r}
+
+# OPRA: No PQ and Low-dose PQ
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_tte = sum(!is.na(Relapse_mean_theta)),
+    mean_tte = mean(Relapse_mean_theta, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in OPRA after %s with TTE output - mean TTE P(failure) = %.4f",
+      n_tte, n_total, group, mean_tte
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+
+# IE: No PQ and High-dose PQ
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_tte = sum(!is.na(Relapse_mean_theta)),
+    mean_tte = mean(Relapse_mean_theta, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in IE after %s with TTE output - mean TTE P(failure) = %.4f",
+      n_tte, n_total, group, mean_tte
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+```
+
+# Pv3Rs mean P(failure)
+
+```{r}
+
+# OPRA: No PQ and Low-dose PQ
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_pv3rs = sum(!is.na(Pv3Rs_only_prob_L)),
+    mean_pv3rs = mean(Pv3Rs_only_prob_L, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in OPRA after %s with Pv3Rs output - mean Pv3Rs P(failure) = %.4f",
+      n_pv3rs, n_total, group, mean_pv3rs
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+
+# IE: No PQ and High-dose PQ
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_pv3rs = sum(!is.na(Pv3Rs_only_prob_L_sitePAFs)),
+    mean_pv3rs = mean(Pv3Rs_only_prob_L_sitePAFs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in IE after %s with Pv3Rs output - mean Pv3Rs P(failure) = %.4f",
+      n_pv3rs, n_total, group, mean_pv3rs
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+```
+
+# TTE-Pv3Rs mean P(failure) - complete data only
+
+```{r}
+
+# OPRA: No PQ and Low-dose PQ
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_tte_pv3rs = sum(!is.na(Pv3Rs_ttoe_prob_L)),
+    mean_tte_pv3rs = mean(Pv3Rs_ttoe_prob_L, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in OPRA after %s with complete TTE-Pv3Rs output - mean TTE-Pv3Rs P(failure) = %.4f",
+      n_tte_pv3rs, n_total, group, mean_tte_pv3rs
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+
+# IE: No PQ and High-dose PQ
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_tte_pv3rs = sum(!is.na(Pv3Rs_ttoe_prob_L_sitePAFs)),
+    mean_tte_pv3rs = mean(Pv3Rs_ttoe_prob_L_sitePAFs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in IE after %s with complete TTE-Pv3Rs output - mean TTE-Pv3Rs P(failure) = %.4f",
+      n_tte_pv3rs, n_total, group, mean_tte_pv3rs
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+```
+
+# TTE-Pv3Rs mean P(failure) - where we use TTE P(failure) if we have a missing TTE-Pv3Rs output
+
+```{r}
+
+# OPRA: No PQ and Low-dose PQ
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  mutate(
+    combined_prob_L = coalesce(Pv3Rs_ttoe_prob_L, Relapse_mean_theta)
+  ) %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_combined = sum(!is.na(combined_prob_L)),
+    n_tte_fallback = sum(is.na(Pv3Rs_ttoe_prob_L) & !is.na(Relapse_mean_theta)),
+    mean_combined = mean(combined_prob_L, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "Low-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in OPRA after %s with TTE-Pv3Rs or TTE fallback output (%d using TTE fallback) - mean TTE-Pv3Rs P(failure) = %.4f",
+      n_combined, n_total, group, n_tte_fallback, mean_combined
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+
+# IE: No PQ and High-dose PQ
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  mutate(
+    combined_prob_L = coalesce(Pv3Rs_ttoe_prob_L_sitePAFs, Relapse_mean_theta)
+  ) %>%
+  group_by(PQ) %>%
+  summarise(
+    n_total = n(),
+    n_combined = sum(!is.na(combined_prob_L)),
+    n_tte_fallback = sum(is.na(Pv3Rs_ttoe_prob_L_sitePAFs) & !is.na(Relapse_mean_theta)),
+    mean_combined = mean(combined_prob_L, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    group = if_else(PQ == 0, "No PQ", "High-dose PQ")
+  ) %>%
+  rowwise() %>%
+  mutate(
+    summary = sprintf(
+      "%d/%d first recs in IE after %s with TTE-Pv3Rs or TTE fallback output (%d using TTE fallback) - mean TTE-Pv3Rs P(failure) = %.4f",
+      n_combined, n_total, group, n_tte_fallback, mean_combined
+    )
+  ) %>%
+  pull(summary) %>%
+  cat(sep = "\n")
+
+```
+

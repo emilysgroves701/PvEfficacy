@@ -1,0 +1,406 @@
+---
+title: "IE_exploring_aSx_before_first_Sx_Pv_rec"
+author: "Emily Groves"
+date: "2026-10-26"
+output: html_document
+---
+
+### Overview of this Rmd file
+
+- in IMPROV Ethiopia, of the patients who experienced a first symptomatic Pv recurrence prior to non-vivax Plasmodium infection or the end of follow-up, how many experienced an asymptomatic Pv rec?
+    - overall, by Rx arm, and by Rx group
+- of these patients, how many aSx Pv recs did each patient experience prior to their first Sx Pv rec?
+- time interval from the preceding aSx rec to the first Sx Pv rec?
+- of the patients who were censored (non-Plasmodium (Pf) infection or end of follow-up), how many experienced an aSx Pv rec prior to censoring?
+    - overall, by Rx arm, and by Rx group
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(forestploter)
+library(grid)
+library(knitr)
+library(kableExtra)
+library(ggtext)
+
+```
+
+# Load the data
+
+```{r}
+
+# Load the master dataset for OPRA and IMPROV Ethiopia - per patient in this dataset we have:
+#   - enrolment episode
+#   - last day of f-up
+#   - all intervening Plasmodium infections, regardless of symptoms
+dat = haven::read_dta('../Data/Master dataset plus parasite sample IDs - IMPROV and OPRA - first and last days and all recs.dta')
+
+# Keep only IMPROV Ethiopia
+IE <- dat %>%
+  filter(sid == "EOGVV")
+
+```
+
+# Keep only patients eligible for inclusion in the analysis
+
+```{r}
+
+# Count the no. of patients
+n_distinct(IE$patientid) # 586
+
+
+# Drop G6PDd patients, patients that were excluded from the trial, and pts not followed past day0
+table(IE$rxarm_exp)
+IE <- IE %>%
+  filter(!rxarm_exp %in% c("CQ_PQ6 8W", "Exclude"))
+IE <- IE %>%
+  group_by(patientid) %>%
+  filter(any(dayofobs > 0, na.rm = TRUE)) %>%
+  ungroup()
+
+
+# Count the no. of patients
+n_distinct(IE$patientid) # 574
+
+```
+
+# Identify patients with a first Sx Pv rec as we define it for our first event analysis
+#   - i.e. the first occurrence of a Sx Pv rec that is not preceded by a Pf monoinfection
+
+```{r}
+
+table(IE$Species)
+
+# For each patient:
+# 1) Identify their first symptomatic Pv recurrence, defined as Species being "PV" or "PF,PV", dayofobs > 0, and Symp_Rec == 1.
+# 2) Check whether they had any Pf monoinfection (Species == "PF") after day 0 but before that first symptomatic Pv recurrence.
+# 3) Assign First_Sx_Pv_rec = 1 to all rows belonging to that patient if no such earlier Pf monoinfection occurred.
+# 4) Otherwise, assign First_Sx_Pv_rec = 0, including patients without a symptomatic Pv recurrence.
+IE <- IE %>%
+  group_by(patientid) %>%
+  mutate(
+    first_sx_pv_day = if (any(
+      Species %in% c("PV", "PF,PV") &
+      dayofobs > 0 &
+      Symp_Rec == 1,
+      na.rm = TRUE
+    )) {
+      min(dayofobs[
+        Species %in% c("PV", "PF,PV") &
+        dayofobs > 0 &
+        !is.na(Symp_Rec) & Symp_Rec == 1
+      ], na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+
+    First_Sx_Pv_rec = as.integer(
+      !is.na(first_sx_pv_day) &
+      !any(
+        Species == "PF" &
+        dayofobs > 0 &
+        dayofobs < first_sx_pv_day,
+        na.rm = TRUE
+      )
+    )
+  ) %>%
+  ungroup()
+
+
+# Check the no. of patients that meet this criteria (expect n=104)
+IE %>%
+  distinct(patientid, First_Sx_Pv_rec) %>%
+  count(First_Sx_Pv_rec) # 104
+
+```
+
+# Of the patients who experienced a first symptomatic Pv recurrence prior to non-vivax Plasmodium infection or the end of follow-up, how many experienced an asymptomatic Pv rec before their first Sx Pv rec?
+#    - overall, by Rx arm, and by Rx group
+
+```{r}
+
+# Create a patient-level dataset
+#     - restrict to patients with First_Sx_Pv_rec == 1, then determine whether they experienced an asymptomatic Pv recurrence before their first symptomatic Pv recurrence
+
+IE_pts_firstSxPvrec <- IE %>%
+  filter(First_Sx_Pv_rec == 1) %>%
+  group_by(patientid) %>%
+  summarise(
+    rxarm_exp = first(rxarm_exp),
+
+    # Day of first symptomatic Pv recurrence
+    first_sx_pv_day = first(first_sx_pv_day),
+
+    # Whether asymptomatic Pv recurrence occurred beforehand
+    Asymp_Pv_rec = as.integer(any(
+      dayofobs > 0 &
+      dayofobs < first_sx_pv_day &
+      Species %in% c("PV", "PF,PV") &
+      !is.na(Symp_Rec) &
+      Symp_Rec == 0,
+      na.rm = TRUE
+    )),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Rx_group = case_when(
+      rxarm_exp == "CQ" ~ "No PQ",
+      rxarm_exp %in% c("CQ_PQ7 14d", "CQ_PQ7 7d") ~ "High-dose PQ",
+      TRUE ~ NA_character_
+    )
+  )
+
+
+# Summarise the no. of firstSxPvrec pts who had a preceding aSx Pv rec
+IE_pts_firstSxPvrec %>%
+  summarise(
+    N_patients = n(),
+    N_asymp_Pv = sum(Asymp_Pv_rec),
+    Percent = round(100 * N_asymp_Pv / N_patients, 1)
+  ) # 21 = 20.2%
+
+
+# By Rx arm
+IE_pts_firstSxPvrec %>%
+  group_by(rxarm_exp) %>%
+  summarise(
+    N_patients = n(),
+    N_asymp_Pv = sum(Asymp_Pv_rec),
+    Percent = round(100 * N_asymp_Pv / N_patients, 1),
+    .groups = "drop"
+  )
+# CQ	        62	15	24.2%
+# CQ_PQ7 14d	21	4	  19.0%
+# CQ_PQ7 7d	  21	2	  9.5%
+
+
+# By Rx group
+IE_pts_firstSxPvrec %>%
+  filter(!is.na(Rx_group)) %>%
+  group_by(Rx_group) %>%
+  summarise(
+    N_patients = n(),
+    N_asymp_Pv = sum(Asymp_Pv_rec),
+    Percent = round(100 * N_asymp_Pv / N_patients, 1),
+    .groups = "drop"
+  )
+# High-dose PQ	42	6	  14.3%
+# No PQ	        62	15	24.2%
+
+
+```
+
+# Of the patients who experienced a Sx Pv rec as their first event and experienced >=1 prior aSx Pv rec, how many aSx Pv recs did each patient experience prior to their first Sx Pv rec?
+
+```{r}
+
+# Count asymptomatic Pv recurrences before first symptomatic Pv recurrence
+asymp_counts <- IE %>%
+  filter(First_Sx_Pv_rec == 1) %>%
+  group_by(patientid) %>%
+  summarise(
+    N_Asymp_Pv_rec = sum(
+      dayofobs > 0 &
+      dayofobs < first_sx_pv_day &
+      Species %in% c("PV", "PF,PV") &
+      Symp_Rec == 0,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+
+# Add counts to patient-level dataset
+IE_pts_firstSxPvrec <- IE_pts_firstSxPvrec %>%
+  left_join(asymp_counts, by = "patientid")
+
+
+# Distribution of number of preceding asymptomatic Pv recurrences
+IE_pts_firstSxPvrec %>%
+  count(N_Asymp_Pv_rec)
+# 20/21 pts had 1 preceding aSx Pv rec; 1/21 had 2 preceding aSx Pv recs
+
+```
+
+# For patients who experienced at least one aSx Pv rec before their first symptomatic Pv recurrence, we want to calculate:
+Time interval (days) = Day of first Sx Pv rec − Day of most recent preceding aSx Pv recurrence
+
+```{r}
+
+# Identify most recent asymptomatic Pv recurrence for these pts, given by asymp_timing
+asymp_timing <- IE %>%
+  filter(First_Sx_Pv_rec == 1) %>%
+  group_by(patientid) %>%
+  summarise(
+    last_asymp_pv_day = if (any(
+      dayofobs > 0 &
+      dayofobs < first_sx_pv_day &
+      Species %in% c("PV", "PF,PV") &
+      Symp_Rec == 0,
+      na.rm = TRUE
+    )) {
+      max(dayofobs[
+        dayofobs > 0 &
+        dayofobs < first_sx_pv_day &
+        Species %in% c("PV", "PF,PV") &
+        !is.na(Symp_Rec) & Symp_Rec == 0
+      ], na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+
+
+# Add timing variables to patient-level dataset
+IE_pts_firstSxPvrec <- IE_pts_firstSxPvrec %>%
+  left_join(asymp_timing, by = "patientid") %>%
+  mutate(
+    Time_asymp_to_Sx = first_sx_pv_day - last_asymp_pv_day
+  )
+
+```
+
+# In how many instances is the time interval from aSx to first Sx Pv rec <=7 days?
+# What are the time intervals for the remaining instances?
+
+```{r}
+
+# 7 days or fewer
+IE_pts_firstSxPvrec %>%
+  filter(!is.na(Time_asymp_to_Sx)) %>%
+  summarise(
+    N_total = n(),
+    N_7days_or_less = sum(Time_asymp_to_Sx <= 7),
+    Percent = round(100 * N_7days_or_less / N_total, 1)
+  )
+# 18/21 cases = 85.7% (86%)
+
+
+# Remaining instances
+IE_pts_firstSxPvrec %>%
+  filter(Time_asymp_to_Sx > 7) %>%
+  count(Time_asymp_to_Sx) %>%
+  arrange(Time_asymp_to_Sx)
+# 11 days, 52 days, and 122 days
+
+```
+
+# Of the patients who were censored (non-Plasmodium (Pf) infection or end of follow-up), how many experienced an aSx Pv rec prior to censoring?
+#    - overall, by Rx arm, and by Rx group
+
+# N.B. the pts who were censored are the pts who did not experience a Sx Pv rec as their first event (i.e. the patients where First_Sx_Pv_rec!=1). This should be n=470 pts.
+# Their censoring event is whichever occurs first: Species="PF" or the end of follow-up, identified by dayofobs=dayofobs_last
+
+```{r}
+
+# Identify censored patients and their censoring day
+IE_pts_censored <- IE %>%
+  filter(First_Sx_Pv_rec != 1) %>%
+  group_by(patientid) %>%
+  summarise(
+    rxarm_exp = first(rxarm_exp),
+
+    # First Pf monoinfection
+    first_pf_day = if (any(
+      Species == "PF" & dayofobs > 0,
+      na.rm = TRUE
+    )) {
+      min(dayofobs[
+        Species == "PF" & dayofobs > 0
+      ], na.rm = TRUE)
+    } else {
+      Inf
+    },
+
+    # End of follow-up
+    end_followup = first(dayofobs_last),
+
+    # Censoring day
+    censor_day = min(first_pf_day, end_followup,
+                     na.rm = TRUE),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Rx_group = case_when(
+      rxarm_exp == "CQ" ~ "No PQ",
+      rxarm_exp %in% c("CQ_PQ7 14d", "CQ_PQ7 7d") ~ "High-dose PQ",
+      TRUE ~ NA_character_
+    )
+  )
+
+
+# Check the no. of censored pts
+n_distinct(IE_pts_censored$patientid) # 470
+
+
+# Identify aSx Pv recurrences before censoring
+asymp_censored <- IE %>%
+  inner_join(
+    IE_pts_censored %>%
+      select(patientid, censor_day),
+    by = "patientid"
+  ) %>%
+  group_by(patientid) %>%
+  summarise(
+    N_Asymp_Pv_rec = sum(
+      dayofobs > 0 &
+      dayofobs < censor_day &
+      Species %in% c("PV", "PF,PV") &
+      Symp_Rec == 0,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+IE_pts_censored <- IE_pts_censored %>%
+  left_join(asymp_censored, by = "patientid") %>%
+  mutate(
+    Asymp_Pv_rec = as.integer(N_Asymp_Pv_rec > 0)
+  )
+
+
+# Overall no. pts who were censored who had an aSx Pv rec prior to censoring
+IE_pts_censored %>%
+  summarise(
+    N_patients = n(),
+    N_asymp_Pv = sum(Asymp_Pv_rec),
+    Percent = round(100 * N_asymp_Pv / N_patients, 1)
+  )
+# 9/470 censored pts =	1.9%
+# 9/574 total pts = 1.6%
+
+
+# By Rx arm
+IE_pts_censored %>%
+  group_by(rxarm_exp) %>%
+  summarise(
+    N_patients = n(),
+    N_asymp_Pv = sum(Asymp_Pv_rec),
+    Percent = round(100 * N_asymp_Pv / N_patients, 1),
+    .groups = "drop"
+  )
+# 6 after CQ, 1 after CQPQ7_14d, 2 after CQPQ7_7d
+# therefore 6 after No PQ, 3 after high-dose PQ
+
+```

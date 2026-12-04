@@ -1,0 +1,578 @@
+---
+title: "TTE model posterior predictive checks"
+author: "Emily Groves"
+date: "2026-10-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Install and/or load all required packages
+source('../required_packages.R')
+new.pkg <- pkgs[!(pkgs %in% installed.packages()[, "Package"])]
+if(length(new.pkg) > 0){ # Install using .R script
+  stop('Please run the script Install_and_load_required_packages.R before returning to this script. Thanks.')}else{
+    sapply(pkgs, require, character.only = TRUE) # Load all packages
+  }
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+
+```
+
+# Load the data
+
+```{r}
+
+## OPRA
+
+dat = haven::read_dta('../Data/OPRA_Time_Data_first_event.dta')
+# rename object so it's trial-specific
+OPRA_dat <- dat
+rm(dat)
+
+load("../Data/StanModels_mod0_OPRA_new3.RData")
+# rename object so it's trial-specific
+OPRA_mod0Fit <- mod0_Fit
+rm(mod0_Fit)
+
+
+## IE
+
+dat = haven::read_dta('../Data/IE_Time_Data_first_event.dta')
+# rename object so it's trial-specific
+IE_dat <- dat
+rm(dat)
+
+load("../Data/StanModels_mod0_IE_new3.RData")
+IE_mod0Fit <- mod0_Fit
+rm(mod0_Fit)
+
+```
+
+# Posterior predictive check
+# - compare observed no. of first recurrences with no. predicted by the fitted model in each treatment group
+
+- for each posterior draw, simulate a hypothetical trial using the fitted model parameters
+- preserve the actual follow-up time for each patient, so that simulated first recurrences occurring after end of f-up aren't counted
+
+Overall, for each treatment group (No PQ or PQ):
+- One posterior draw: Gives a joint set of values for all seven model parameters
+- Simulate one first recurrence time per patient: Choose reinfection, periodic failure, or constant-rate failure, then simulate the event time
+- Apply each patient's follow-up limit: Count simulated events occurring before the end of follow-up
+- Repeat this for all 1000 posterior draws: Gives a posterior predictive distribution of the number of first recurrences in each treatment group
+
+### OPRA
+
+# Posterior predictive check
+
+```{r}
+
+# ============================================================
+# Posterior predictive check:
+# Number of first recurrences in OPRA, by PQ treatment group
+# ============================================================
+
+# Extract posterior parameter draws
+OPRA_thetas_ppc <- rstan::extract(OPRA_mod0Fit)
+
+# Number of posterior draws
+OPRA_n_draws <- length(OPRA_thetas_ppc$lambda)
+
+# Observed first recurrence counts
+OPRA_obs_noPQ <- sum(OPRA_dat$PQ == 0 & OPRA_dat$Censored == 0)
+OPRA_obs_PQ   <- sum(OPRA_dat$PQ == 1 & OPRA_dat$Censored == 0)
+
+# Patient treatment group and follow-up window
+OPRA_PQ_status <- OPRA_dat$PQ
+OPRA_FU_limit  <- OPRA_dat$FU_time
+
+# Check data
+stopifnot(
+  nrow(OPRA_dat) == length(unique(OPRA_dat$patientid)),
+  all(OPRA_PQ_status %in% c(0, 1)),
+  all(is.finite(OPRA_FU_limit)),
+  all(OPRA_FU_limit >= 0),
+  all(OPRA_dat$Censored %in% c(0, 1)),
+  all(OPRA_dat$Time_to_event[OPRA_dat$Censored == 0] <=
+        OPRA_FU_limit[OPRA_dat$Censored == 0])
+)
+
+# Store simulated recurrence counts
+OPRA_sim_noPQ <- numeric(OPRA_n_draws)
+OPRA_sim_PQ   <- numeric(OPRA_n_draws)
+
+set.seed(123)
+
+# Loop over posterior draws
+for (OPRA_j in seq_len(OPRA_n_draws)) {
+
+  # Posterior parameter values from the same draw
+  OPRA_p_relapse <- plogis(
+    OPRA_thetas_ppc$logit_p[OPRA_j] +
+      OPRA_PQ_status * OPRA_thetas_ppc$PQ_effect[OPRA_j]
+  )
+
+  OPRA_p_early <- plogis(OPRA_thetas_ppc$logit_EarlyL[OPRA_j])
+
+  # Assign each patient a recurrence type - assignment is weighted according to p (affected by delta if PQ) and q
+  # 1 = reinfection
+  # 2 = periodic failure
+  # 3 = constant-rate failure
+
+  OPRA_u <- runif(nrow(OPRA_dat))
+
+  OPRA_recurrence_type <- ifelse(
+    OPRA_u < (1 - OPRA_p_relapse),
+    1,
+    ifelse(
+      OPRA_u < (1 - OPRA_p_relapse) + OPRA_p_relapse * OPRA_p_early,
+      2,
+      3
+    )
+  )
+
+  # Simulate first recurrence times
+  OPRA_simulated_times <- numeric(nrow(OPRA_dat))
+
+  # Reinfection
+  OPRA_idx <- OPRA_recurrence_type == 1
+  OPRA_simulated_times[OPRA_idx] <- rexp(
+    sum(OPRA_idx),
+    rate = OPRA_thetas_ppc$lambda[OPRA_j]
+  )
+
+  # Periodic failure
+  OPRA_idx <- OPRA_recurrence_type == 2
+  OPRA_simulated_times[OPRA_idx] <- rweibull(
+    sum(OPRA_idx),
+    shape = OPRA_thetas_ppc$schiz_shape[OPRA_j],
+    scale = OPRA_thetas_ppc$schiz_scale[OPRA_j]
+  )
+
+  # Constant-rate failure
+  OPRA_idx <- OPRA_recurrence_type == 3
+  OPRA_simulated_times[OPRA_idx] <- rexp(
+    sum(OPRA_idx),
+    rate = OPRA_thetas_ppc$gamma[OPRA_j]
+  )
+
+  # Count first recurrences within follow-up
+  OPRA_simulated_recurrence <- OPRA_simulated_times <= OPRA_FU_limit
+
+  OPRA_sim_noPQ[OPRA_j] <- sum(
+    OPRA_simulated_recurrence[OPRA_PQ_status == 0]
+  )
+
+  OPRA_sim_PQ[OPRA_j] <- sum(
+    OPRA_simulated_recurrence[OPRA_PQ_status == 1]
+  )
+}
+
+# ============================================================
+# Summarise results
+# ============================================================
+
+OPRA_ppc_summary <- data.frame(
+  Treatment = c("No PQ", "PQ"),
+  Observed = c(OPRA_obs_noPQ, OPRA_obs_PQ),
+  Predicted_mean = c(mean(OPRA_sim_noPQ), mean(OPRA_sim_PQ)),
+  Predicted_025 = c(
+    quantile(OPRA_sim_noPQ, 0.025),
+    quantile(OPRA_sim_PQ, 0.025)
+  ),
+  Predicted_975 = c(
+    quantile(OPRA_sim_noPQ, 0.975),
+    quantile(OPRA_sim_PQ, 0.975)
+  )
+)
+
+print(OPRA_ppc_summary)
+
+# ============================================================
+# Write summary statements
+# ============================================================
+
+writeLines(
+  sprintf(
+    paste0(
+      "Without PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f).\n\n",
+      "With PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f)."
+    ),
+
+    OPRA_obs_noPQ,
+    mean(OPRA_sim_noPQ),
+    quantile(OPRA_sim_noPQ, 0.025),
+    quantile(OPRA_sim_noPQ, 0.975),
+
+    OPRA_obs_PQ,
+    mean(OPRA_sim_PQ),
+    quantile(OPRA_sim_PQ, 0.025),
+    quantile(OPRA_sim_PQ, 0.975)
+  )
+)
+
+```
+
+# Plot the posterior predictive distributions
+
+```{r}
+
+# Prepare posterior predictive data for plotting
+OPRA_ppc_plot_data <- tibble(
+  Draw = seq_along(OPRA_sim_noPQ),
+  `No PQ` = OPRA_sim_noPQ,
+  `PQ` = OPRA_sim_PQ
+) %>%
+  pivot_longer(
+    cols = c(`No PQ`, `PQ`),
+    names_to = "Treatment",
+    values_to = "Simulated_recurrences"
+  ) %>%
+  mutate(Treatment = factor(Treatment, levels = c("No PQ", "PQ")))
+
+# Observed recurrence counts
+OPRA_ppc_observed <- tibble(
+  Treatment = factor(c("No PQ", "PQ"), levels = c("No PQ", "PQ")),
+  Observed = c(OPRA_obs_noPQ, OPRA_obs_PQ)
+)
+
+# Plot posterior predictive distributions
+OPRA_PPC_recurrences <- ggplot(
+  OPRA_ppc_plot_data,
+  aes(x = Simulated_recurrences)
+) +
+  geom_histogram(
+    bins = 30,
+    fill = "grey80",
+    colour = "white",
+    alpha = 0.8
+  ) +
+  geom_vline(
+    data = OPRA_ppc_observed,
+    aes(xintercept = Observed, colour = "Observed"),
+    linewidth = 1.2
+  ) +
+  facet_wrap(~ Treatment, scales = "free_x", nrow = 1) +
+  scale_colour_manual(
+    name = NULL,
+    values = c("Observed" = "red")
+  ) +
+  labs(
+    #title = "Posterior predictive check: OPRA",
+    #subtitle = "Observed versus model-predicted numbers of first recurrences",
+    x = "Number of first recurrences",
+    y = "Frequency across posterior predictive simulations"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    #plot.title = element_text(face = "bold", size = 15),
+    #plot.subtitle = element_text(size = 11),
+    strip.text = element_text(face = "bold", size = 12),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(size = 11),
+    panel.spacing = unit(1.5, "lines")
+  )
+
+# Display plot
+OPRA_PPC_recurrences
+
+```
+
+### IE
+
+# Posterior predictive check
+
+```{r}
+
+# ============================================================
+# Posterior predictive check:
+# Number of first recurrences in IE, by PQ treatment group
+# ============================================================
+
+# Extract posterior parameter draws
+IE_thetas_ppc <- rstan::extract(IE_mod0Fit)
+
+# Number of posterior draws
+IE_n_draws <- length(IE_thetas_ppc$lambda)
+
+# Observed first recurrence counts
+IE_obs_noPQ <- sum(IE_dat$PQ == 0 & IE_dat$Censored == 0)
+IE_obs_PQ   <- sum(IE_dat$PQ == 1 & IE_dat$Censored == 0)
+
+# Patient treatment group and follow-up window
+IE_PQ_status <- IE_dat$PQ
+IE_FU_limit  <- IE_dat$FU_time
+
+# Check data
+stopifnot(
+  nrow(IE_dat) == length(unique(IE_dat$patientid)),
+  all(IE_PQ_status %in% c(0, 1)),
+  all(is.finite(IE_FU_limit)),
+  all(IE_FU_limit >= 0),
+  all(IE_dat$Censored %in% c(0, 1)),
+  all(IE_dat$Time_to_event[IE_dat$Censored == 0] <=
+        IE_FU_limit[IE_dat$Censored == 0])
+)
+
+# Store simulated recurrence counts
+IE_sim_noPQ <- numeric(IE_n_draws)
+IE_sim_PQ   <- numeric(IE_n_draws)
+
+set.seed(123)
+
+# Loop over posterior draws
+for (IE_j in seq_len(IE_n_draws)) {
+
+  # Posterior parameter values from the same draw
+  IE_p_relapse <- plogis(
+    IE_thetas_ppc$logit_p[IE_j] +
+      IE_PQ_status * IE_thetas_ppc$PQ_effect[IE_j]
+  )
+
+  IE_p_early <- plogis(IE_thetas_ppc$logit_EarlyL[IE_j])
+
+  # Assign each patient a recurrence type - assignment is weighted according to p (affected by delta if PQ) and q
+  # 1 = reinfection
+  # 2 = periodic failure
+  # 3 = constant-rate failure
+
+  IE_u <- runif(nrow(IE_dat))
+
+  IE_recurrence_type <- ifelse(
+    IE_u < (1 - IE_p_relapse),
+    1,
+    ifelse(
+      IE_u < (1 - IE_p_relapse) + IE_p_relapse * IE_p_early,
+      2,
+      3
+    )
+  )
+
+  # Simulate first recurrence times
+  IE_simulated_times <- numeric(nrow(IE_dat))
+
+  # Reinfection
+  IE_idx <- IE_recurrence_type == 1
+  IE_simulated_times[IE_idx] <- rexp(
+    sum(IE_idx),
+    rate = IE_thetas_ppc$lambda[IE_j]
+  )
+
+  # Periodic failure
+  IE_idx <- IE_recurrence_type == 2
+  IE_simulated_times[IE_idx] <- rweibull(
+    sum(IE_idx),
+    shape = IE_thetas_ppc$schiz_shape[IE_j],
+    scale = IE_thetas_ppc$schiz_scale[IE_j]
+  )
+
+  # Constant-rate failure
+  IE_idx <- IE_recurrence_type == 3
+  IE_simulated_times[IE_idx] <- rexp(
+    sum(IE_idx),
+    rate = IE_thetas_ppc$gamma[IE_j]
+  )
+
+  # Count first recurrences within follow-up
+  IE_simulated_recurrence <- IE_simulated_times <= IE_FU_limit
+
+  IE_sim_noPQ[IE_j] <- sum(
+    IE_simulated_recurrence[IE_PQ_status == 0]
+  )
+
+  IE_sim_PQ[IE_j] <- sum(
+    IE_simulated_recurrence[IE_PQ_status == 1]
+  )
+}
+
+# ============================================================
+# Summarise results
+# ============================================================
+
+IE_ppc_summary <- data.frame(
+  Treatment = c("No PQ", "PQ"),
+  Observed = c(IE_obs_noPQ, IE_obs_PQ),
+  Predicted_mean = c(mean(IE_sim_noPQ), mean(IE_sim_PQ)),
+  Predicted_025 = c(
+    quantile(IE_sim_noPQ, 0.025),
+    quantile(IE_sim_PQ, 0.025)
+  ),
+  Predicted_975 = c(
+    quantile(IE_sim_noPQ, 0.975),
+    quantile(IE_sim_PQ, 0.975)
+  )
+)
+
+print(IE_ppc_summary)
+
+# ============================================================
+# Write summary statements
+# ============================================================
+
+writeLines(
+  sprintf(
+    paste0(
+      "Without PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f).\n\n",
+      "With PQ, there were %s observed first recurrences. ",
+      "The model predicted a mean of %.1f first recurrences ",
+      "(95%% posterior predictive interval: %.0f–%.0f)."
+    ),
+
+    IE_obs_noPQ,
+    mean(IE_sim_noPQ),
+    quantile(IE_sim_noPQ, 0.025),
+    quantile(IE_sim_noPQ, 0.975),
+
+    IE_obs_PQ,
+    mean(IE_sim_PQ),
+    quantile(IE_sim_PQ, 0.025),
+    quantile(IE_sim_PQ, 0.975)
+  )
+)
+
+```
+
+# Plot the posterior predictive distributions
+
+```{r}
+
+# Prepare posterior predictive data for plotting
+IE_ppc_plot_data <- tibble(
+  Draw = seq_along(IE_sim_noPQ),
+  `No PQ` = IE_sim_noPQ,
+  `PQ` = IE_sim_PQ
+) %>%
+  pivot_longer(
+    cols = c(`No PQ`, `PQ`),
+    names_to = "Treatment",
+    values_to = "Simulated_recurrences"
+  ) %>%
+  mutate(Treatment = factor(Treatment, levels = c("No PQ", "PQ")))
+
+# Observed recurrence counts
+IE_ppc_observed <- tibble(
+  Treatment = factor(c("No PQ", "PQ"), levels = c("No PQ", "PQ")),
+  Observed = c(IE_obs_noPQ, IE_obs_PQ)
+)
+
+# Plot posterior predictive distributions
+IE_PPC_recurrences <- ggplot(
+  IE_ppc_plot_data,
+  aes(x = Simulated_recurrences)
+) +
+  geom_histogram(
+    bins = 30,
+    fill = "grey80",
+    colour = "white",
+    alpha = 0.8
+  ) +
+  geom_vline(
+    data = IE_ppc_observed,
+    aes(xintercept = Observed, colour = "Observed"),
+    linewidth = 1.2
+  ) +
+  facet_wrap(~ Treatment, scales = "free_x", nrow = 1) +
+  scale_colour_manual(
+    name = NULL,
+    values = c("Observed" = "red")
+  ) +
+  labs(
+    #title = "Posterior predictive check: IE",
+    #subtitle = "Observed versus model-predicted numbers of first recurrences",
+    x = "Number of first recurrences",
+    y = "Frequency across posterior predictive simulations"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    #plot.title = element_text(face = "bold", size = 15),
+    #plot.subtitle = element_text(size = 11),
+    strip.text = element_text(face = "bold", size = 12),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(size = 11),
+    panel.spacing = unit(1.5, "lines")
+  )
+
+# Display plot
+IE_PPC_recurrences
+
+```
+
+### Now create a panelled figure where the plots for OPRA are (a), and the plots for IE are (b)
+
+```{r}
+
+# ============================================================
+# Panel OPRA and IE posterior predictive check plots
+# ============================================================
+
+# Update OPRA treatment labels
+OPRA_PPC_recurrences_panel <- OPRA_PPC_recurrences +
+  scale_x_continuous() +
+  facet_wrap(
+    ~ Treatment,
+    scales = "free_x",
+    nrow = 1,
+    labeller = as_labeller(c(
+      "No PQ" = "No primaquine",
+      "PQ" = "Low-dose primaquine"
+    ))
+  ) +
+  labs(
+    x = NULL,
+    y = "Frequency across posterior predictive simulations"
+  )
+
+# Update IE treatment labels
+IE_PPC_recurrences_panel <- IE_PPC_recurrences +
+  facet_wrap(
+    ~ Treatment,
+    scales = "free_x",
+    nrow = 1,
+    labeller = as_labeller(c(
+      "No PQ" = "No primaquine",
+      "PQ" = "High-dose primaquine"
+    ))
+  ) +
+  labs(
+    x = "Number of first recurrences",
+    y = "Frequency across posterior predictive simulations"
+  )
+
+# Combine plots vertically
+OPRA_IE_TTE_PPC <-
+  (OPRA_PPC_recurrences_panel /
+     IE_PPC_recurrences_panel) +
+  plot_annotation(
+    tag_levels = "a"
+  ) &
+  theme(
+    plot.tag = element_text(
+      face = "bold",
+      size = 16
+    ),
+    plot.tag.position = c(0.01, 0.99)
+  )
+
+# Display combined figure
+OPRA_IE_TTE_PPC
+
+
+# Save plot
+#ggsave("Saved figures as PNG files/OPRA_IE_TTE_PPC_first_recs_new3.png", plot = OPRA_IE_TTE_PPC, width = 10, height = 11, dpi = 300, bg = "white")
+
+```
+

@@ -1,0 +1,299 @@
+---
+title: "Distributions of relatedness (%IBD)"
+author: "Emily Groves"
+date: "2026-08-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Because Figure files need a name without "%"
+knitr::opts_chunk$set(fig.path = "Distributions_of_relatedness_pctIBD_files/figure-html/")
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+# Dcifer outputs from pairwise analysis of all setting-specific day0 infections with genetic data available
+load('../RData/Genetic_data/OPRA_day0_IBD.RData')
+load('../RData/Genetic_data/IE_AM_day0_IBD.RData')
+load('../RData/Genetic_data/IE_MH_day0_IBD.RData')
+
+```
+
+# Calculate the 95th and 99th percentiles of the %IBD distributions
+
+```{r}
+
+# OPRA - Calculate 95th and 99th percentiles
+OPRA_q95 <- quantile(OPRA_day0_IBD$estimate, 0.95)
+OPRA_q99 <- quantile(OPRA_day0_IBD$estimate, 0.99)
+
+# IE_AM - Calculate 95th and 99th percentiles
+IE_AM_q95 <- quantile(IE_AM_day0_IBD$estimate, 0.95)
+IE_AM_q99 <- quantile(IE_AM_day0_IBD$estimate, 0.99)
+
+# IE_MH - Calculate 95th and 99th percentiles
+IE_MH_q95 <- quantile(IE_MH_day0_IBD$estimate, 0.95)
+IE_MH_q99 <- quantile(IE_MH_day0_IBD$estimate, 0.99)
+
+```
+
+# Plot
+
+```{r}
+
+#---------------------------------------
+# Combine datasets
+#---------------------------------------
+IBD_df <- bind_rows(
+  OPRA_day0_IBD  %>% mutate(setting = "OPRA"),
+  IE_AM_day0_IBD %>% mutate(setting = "IE_AM"),
+  IE_MH_day0_IBD %>% mutate(setting = "IE_MH")
+)
+
+thresholds <- tibble(
+  setting = c("OPRA", "IE_AM", "IE_MH"),
+  q95 = c(OPRA_q95, IE_AM_q95, IE_MH_q95),
+  q99 = c(OPRA_q99, IE_AM_q99, IE_MH_q99)
+)
+
+#---------------------------------------
+# Function to make each histogram
+#---------------------------------------
+make_IBD_hist <- function(setting_name, panel){
+
+  dat <- filter(IBD_df, setting == setting_name)
+  thr <- filter(thresholds, setting == setting_name)
+  n_obs <- nrow(dat)
+
+  # Determine y-axis limit from histogram counts
+  hist_info <- hist(
+    dat$estimate,
+    breaks = seq(0, 1, by = 0.025),
+    plot = FALSE
+  )
+
+  ymax <- ceiling(max(hist_info$counts) * 1.12)
+
+  ggplot(dat, aes(x = estimate)) +
+    geom_histogram(
+      binwidth = 0.025,
+      boundary = 0,
+      closed = "left",
+      fill = alpha("#377EB8", 0.65),
+      colour = "white",
+      linewidth = 0.2
+    ) +
+    geom_vline(
+      xintercept = thr$q95,
+      colour = "grey40",
+      linetype = "dashed",
+      linewidth = 0.8
+    ) +
+    geom_vline(
+      xintercept = thr$q99,
+      colour = "grey40",
+      linetype = "dotted",
+      linewidth = 0.8
+    ) +
+    annotate(
+      "text",
+      x = thr$q95 + 0.01,
+      y = ymax * 0.90,
+      label = sprintf("%.1f%% = 95%% threshold", 100 * thr$q95),
+      hjust = 0,
+      vjust = 1,
+      colour = "grey40",
+      size = 5
+    ) +
+    annotate(
+      "text",
+      x = thr$q99 + 0.01,
+      y = ymax * 0.70,
+      label = sprintf("%.1f%% = 99%% threshold", 100 * thr$q99),
+      hjust = 0,
+      vjust = 1,
+      colour = "grey40",
+      size = 5
+    ) +
+    scale_x_continuous(
+      limits = c(0, 1),
+      breaks = seq(0, 1, 0.25),
+      labels = percent_format(accuracy = 1),
+      expand = c(0, 0)
+    ) +
+    scale_y_continuous(
+      limits = c(0, ymax),
+      expand = expansion(mult = c(0, 0))
+    ) +
+    labs(
+      title = paste0("n = ", n_obs, " pairwise comparisons"),
+      x = "% IBD estimate",
+      y = "Number of sample pairs"
+    ) +
+    theme_classic(base_size = 15) +
+    theme(
+      plot.title = element_text(face = "plain", hjust = 0),
+      plot.title.position = "plot",
+      axis.title = element_text(size = 15),
+      axis.text = element_text(size = 13),
+      plot.margin = margin(5.5, 12, 5.5, 5.5)
+    )
+}
+
+#---------------------------------------
+# Create plots
+#---------------------------------------
+p1 <- make_IBD_hist("OPRA", "a") + labs(x = NULL)
+p2 <- make_IBD_hist("IE_AM", "b") + labs(x = NULL)
+p3 <- make_IBD_hist("IE_MH", "c")
+
+#---------------------------------------
+# Combine
+#---------------------------------------
+IBD_hist_figure <-
+  p1 /
+  p2 /
+  p3 +
+  plot_layout(ncol = 1) +
+  plot_annotation(
+    tag_levels = "A",
+    theme = theme(
+      plot.tag = element_text(face = "bold", size = 18)
+    )
+  )
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/IBD_distributions_day0_infections.png", plot = IBD_hist_figure, width = 10, height = 15, dpi = 300, bg = "white")
+
+```
+
+# Version of the plot showing the 95th percentile only
+
+```{r}
+
+#---------------------------------------
+# Function to make each histogram
+#---------------------------------------
+make_IBD_hist_q95 <- function(setting_name){
+
+  dat <- filter(IBD_df, setting == setting_name)
+  thr <- filter(thresholds, setting == setting_name)
+  n_obs <- nrow(dat)
+
+  # Determine y-axis limit from histogram counts
+  hist_info <- hist(
+    dat$estimate,
+    breaks = seq(0, 1, by = 0.025),
+    plot = FALSE
+  )
+
+  ymax <- ceiling(max(hist_info$counts) * 1.12)
+
+  ggplot(dat, aes(x = estimate)) +
+    geom_histogram(
+      binwidth = 0.025,
+      boundary = 0,
+      closed = "left",
+      fill = alpha("#377EB8", 0.65),
+      colour = "white",
+      linewidth = 0.2
+    ) +
+    geom_vline(
+      xintercept = thr$q95,
+      colour = "grey40",
+      linetype = "dashed",
+      linewidth = 0.8
+    ) +
+    annotate(
+      "text",
+      x = thr$q95 + 0.01,
+      y = ymax * 0.90,
+      label = sprintf("%.1f%% = 95th percentile", 100 * thr$q95),
+      hjust = 0,
+      vjust = 1,
+      colour = "grey40",
+      size = 5
+    ) +
+    scale_x_continuous(
+      limits = c(0, 1),
+      breaks = seq(0, 1, 0.25),
+      labels = percent_format(accuracy = 1),
+      expand = c(0, 0)
+    ) +
+    scale_y_continuous(
+      limits = c(0, ymax),
+      expand = expansion(mult = c(0, 0))
+    ) +
+    labs(
+      title = paste0("n = ", n_obs, " pairwise comparisons"),
+      x = "% IBD estimate",
+      y = "Number of sample pairs"
+    ) +
+    theme_classic(base_size = 15) +
+    theme(
+      plot.title = element_text(face = "plain", hjust = 0),
+      plot.title.position = "plot",
+      axis.title = element_text(size = 15),
+      axis.text = element_text(size = 13),
+      plot.margin = margin(5.5, 12, 5.5, 5.5)
+    )
+}
+
+#---------------------------------------
+# Create plots
+#---------------------------------------
+p1_q95 <- make_IBD_hist_q95("OPRA") + labs(x = NULL)
+p2_q95 <- make_IBD_hist_q95("IE_AM") + labs(x = NULL)
+p3_q95 <- make_IBD_hist_q95("IE_MH")
+
+#---------------------------------------
+# Combine
+#---------------------------------------
+IBD_hist_figure_q95 <-
+  p1_q95 /
+  p2_q95 /
+  p3_q95 +
+  plot_layout(ncol = 1) +
+  plot_annotation(
+    tag_levels = "a",
+    theme = theme(
+      plot.tag = element_text(face = "bold", size = 18)
+    )
+  )
+
+#---------------------------------------
+# Save
+#---------------------------------------
+#ggsave("../Figures/Saved figures as PNG files/IBD_distributions_day0_infections_q95.png", plot = IBD_hist_figure_q95, width = 10, height = 15, dpi = 300, bg = "white")
+
+```
+

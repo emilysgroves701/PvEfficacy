@@ -1,0 +1,1241 @@
+---
+title: "Genetic_Data_Analysis_OPRA_firstevent"
+author: "Emily Groves"
+date: "2026-03-21"
+output: html_document
+---
+
+### Summary of the analyses in and outputs produced by this Rmd file
+
+- the MOIRE-based population allele frequencies and per-marker effective cardinality
+- Dcifer-based relatedness between pairs of enrolment infections and between enrolment and first recurrent infections
+- the Pv3Rs probabilities of treatment failure using uniform priors (genetic-only model) and using time-to-recurrence model-generated priors (combined models)
+- the counts of patients and infections analysed (Figure 1)
+- the patient-level dataset for the weighted Kaplan-Meier and Cox analyses
+- the Pv3Rs false-failure analysis
+
+**Inputs and outputs.**
+All inputs are read from `data_dir` and `rdata_dir`, set in the `setup` chunk.
+Nothing is written unless `SAVE_OUTPUTS = TRUE`; outputs then go to `rdata_dir`.
+Long computations are controlled by the `RUN_*` flags. When a flag is `FALSE`, the pre-computed result is loaded from `rdata_dir`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+### Set up
+
+# Load required packages
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(dcifer)
+
+
+### Inputs and outputs
+
+# Location of raw data inputs
+data_dir  <- "../Data"
+
+# Location of computed inputs and outputs
+rdata_dir <- "../RData"
+
+
+# Write outputs (.RData) to rdata_dir? FALSE = write nothing.
+# N.B. TRUE overwrites any existing files of the same name in rdata_dir.
+SAVE_OUTPUTS <- FALSE
+
+save_output <- function(objects, file) {
+  if (SAVE_OUTPUTS) save(list = objects, file = file, envir = parent.frame())
+}
+
+
+### Long computations: TRUE = run; FALSE = load pre-computed results from rdata_dir
+RUN_MOIRE    <- FALSE  # MOIRE allele frequency estimation
+RUN_Pv3Rs    <- FALSE  # Pv3Rs on enrolment-first recurrence pairs
+Run_probs    <- FALSE  # Pv3Rs on 1000 random pairs of enrolment infections
+Run_min_prob <- FALSE  # minimum (irreducible) P(failure) for the 1000 pairs; needs maxima_cumnMOI9.RData from Pv3Rs_maxima_cumnMOI9.Rmd
+
+# N.B. the Dcifer relatedness estimates are always computed
+
+```
+
+# Load and subset the data
+
+```{r}
+
+# Clinical data plus microhaplotype data that passed the bioinformatics filtering thresholds:
+#   - rmindel=T                       Remove alleles with indels
+#   - allele_count_cutoff=5           The min. no. of paired reads per allele at a locus in a sample
+#   - allele proportion=0.05          Each allele's no. paired reads must be >=5% of the paired reads of the major allele seen at that locus in that sample
+#   - nsample_per_allele_cutoff=5     An allele must appear in >=5 samples
+#   - minimum_total_cutoff=50         In each sample, every locus must have at least 50 total paired reads
+#   - minimum_nloci=55                All samples must have >=55 loci that pass at these thresholds
+
+# One row per allele detected at a given locus in a given sample.
+dat <- haven::read_dta(file.path(data_dir, "Streamlined clinical and filtered microhap allele data - 18-03-26_episodefirstevent.dta"))
+
+# Time-to-first event data with the time-to-recurrence (TTE) model results:
+#   - per first recurrence, the mean, 2.5th, and 97.5th centiles of 1000 posterior draws for P(failure) and P(reinfection)
+#   - per censored observation, the same for a hypothetical future first recurrence (N.B. these are not used in downstream analyses)
+load(file.path(rdata_dir, "TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData"))
+
+
+# Subset to OPRA and add the PQ variable
+OPRA <- dat %>%
+  filter(study == "OPRA") %>%
+  mutate(
+    PQ = case_when(
+      rxarm_exp %in% c("AL", "CQ") ~ 0,
+      rxarm_exp %in% c("AL_PQ3.5 14d", "CQ_PQ3.5 14d") ~ 1)
+  )
+length(unique(OPRA$patientid)) # 366 patients with parasite genetic data (of 398)
+length(unique(OPRA$sample_id)) # 658 samples
+table(OPRA$rxarm_exp, OPRA$PQ, useNA = "ifany")
+
+# Enrolment (day 0) infections
+OPRA_day0 <- dat %>%
+  filter(study == "OPRA",
+         !is.na(dayofobs),
+         dayofobs == 0)
+length(unique(OPRA_day0$sample_id)) # 360 enrolment infections genotyped and passed filtering
+
+save_output("OPRA_day0", file.path(rdata_dir, "Genetic_data/OPRA_day0.RData"))
+
+```
+
+# Population allele frequencies (MOIRE)
+
+```{r}
+
+### Estimate population allele frequencies (PAFs) with MOIRE:
+###   - using OPRA enrolment infections only
+###   - adding a frequency of 0.0001 for alleles seen only in recurrences
+###   - then renormalising so frequencies sum to 1 per locus
+
+if (RUN_MOIRE) {
+
+  # MOIRE's input format: one row per sample-locus-allele
+  moire_OPRA_day0 <- OPRA_day0 %>%
+    select(sample_id, locus = locus_new, allele = allele_new) %>%
+    distinct()
+
+  data <- load_long_form_data(moire_OPRA_day0, warn_uninformative = TRUE)
+  # keeps 92 of 93 loci for n=360 samples (removes monomorphic locus 28)
+
+  # N.B. The manuscript results used moire 3.5.0, which seeds its sampler from the system's random
+  # device and ignores set.seed(), so they cannot be regenerated exactly; a re-run (with any moire
+  # version) gives slightly different allele frequencies. Thus downstream results that depend on
+  # these frequencies will be minorly different (Pv3Rs-generated probabilities, relatedness estimates,
+  # and the results of the reinfection-adjusted treatment efficacy analyses)
+  tic()
+  set.seed(123)
+  moire_results_OPRA_day0 <- moire::run_mcmc(
+    data,
+    is_missing = data$is_missing,
+    burnin = 10000,
+    samples_per_chain = 1000,
+    thin = 1,
+    verbose = TRUE,
+    num_chains = 1,
+    num_cores = 1
+  )
+  toc()
+
+  save_output("moire_results_OPRA_day0", file.path(rdata_dir, "Genetic_data/moire_results_OPRA_day0.RData"))
+
+} else {
+  load(file.path(rdata_dir, "Genetic_data/moire_results_OPRA_day0.RData"))
+}
+
+allele_freq_summary_OPRA_day0 <- moire::summarize_allele_freqs(moire_results_OPRA_day0)
+sum(is.na(allele_freq_summary_OPRA_day0$post_allele_freqs_mean)) # none missing
+
+
+### Final PAFs: day 0 posterior mean frequencies plus 0.0001 for recurrence-only alleles, renormalised per locus
+
+day0_af <- allele_freq_summary_OPRA_day0 %>%
+  select(locus, allele, freq = post_allele_freqs_mean) %>%
+  mutate(freq = as.numeric(freq))
+
+# All alleles seen in the OPRA data
+all_af <- OPRA %>%
+  select(locus_new, allele_new) %>%
+  distinct() %>%
+  rename(
+    locus  = locus_new,
+    allele = allele_new
+  )
+
+# Alleles seen in recurrences but not in any day 0 infection
+rec_only <- anti_join(all_af, day0_af, by = c("locus", "allele")) # 7 alleles
+
+pseudo_rows <- rec_only %>%
+  mutate(freq = 0.0001)
+
+OPRA_PAF_day0_smallrec <- bind_rows(day0_af, pseudo_rows) %>%
+  group_by(locus) %>%
+  mutate(freq = freq / sum(freq, na.rm = TRUE)) %>%
+  ungroup()
+
+# Check PAFs sum to 1 per locus (expect zero rows)
+OPRA_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(sum_freq = sum(freq)) %>%
+  filter(abs(sum_freq - 1) > 1e-8)
+
+save_output("OPRA_PAF_day0_smallrec", file.path(rdata_dir, "Genetic_data/OPRA_PAF_day0_smallrec.RData"))
+
+```
+
+# Per-marker effective cardinality
+
+```{r}
+
+### Effective cardinality per marker = 1 / sum(allele frequency^2)
+
+OPRA_effective_cardinality <- OPRA_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(
+    K_eff = 1 / sum(freq^2, na.rm = TRUE),
+    n_alleles = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(K_eff)) %>%
+  mutate(rank = row_number())
+
+OPRA_effective_cardinality %>%
+  summarise(
+    n_markers = n(),
+    median_K = median(K_eff),
+    min_K = min(K_eff),
+    max_K = max(K_eff),
+    n_K_ge3 = sum(K_eff >= 3),
+    prop_K_ge3 = mean(K_eff >= 3)
+  )
+
+```
+
+# Relatedness between pairs of enrolment infections (Dcifer)
+
+```{r}
+
+### Pairwise %IBD between all OPRA enrolment infections - the background relatedness distribution
+
+OPRA_day0_dcifer <- OPRA_day0 %>%
+  select(
+    sampleID = sample_id,
+    locus    = locus_new,
+    allele   = allele_new
+  )
+
+dsmp <- formatDat(OPRA_day0_dcifer, svar = "sampleID", lvar = "locus", avar = "allele")
+
+# Naive COI per infection (as for Pv3Rs)
+coi <- getCOI(dsmp, lrank = 1)
+
+# MOIRE-based PAFs in Dcifer's format
+afreq <- OPRA_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(freqs = list(setNames(freq, allele)), .groups = "drop") %>%
+  deframe()
+
+choose(length(dsmp), 2) # 64,620 pairwise comparisons
+
+tic()
+OPRA_day0_IBD <- ibdDat(dsmp, coi, afreq, pval = TRUE, confint = TRUE,
+                        rnull = 0, alpha = 0.05, nr = 1000)
+toc()
+
+
+# Tidy the Dcifer output into one row per unordered pair of infections
+pick_non_na <- function(x) {
+  x2 <- x[!is.na(x)]
+  if (length(x2)) x2[1] else NA_real_
+}
+
+tidy_ibdDat <- function(ibd) {
+  as.data.frame(ibd) %>%
+    rownames_to_column(var = "sample1") %>%
+    pivot_longer(cols = -sample1,
+                 names_to = "sample2_metric",
+                 values_to = "value") %>%
+    extract(col = sample2_metric,
+            into = c("sample2", "metric"),
+            regex = "^(.*)\\.([^.]+)$") %>%
+    mutate(value = as.numeric(value)) %>%
+    pivot_wider(names_from = metric, values_from = value) %>%
+    filter(sample1 != sample2) %>%
+    mutate(
+      pair_a = pmin(sample1, sample2),
+      pair_b = pmax(sample1, sample2)
+    ) %>%
+    group_by(pair_a, pair_b) %>%
+    summarise(across(where(is.numeric), pick_non_na),
+              .groups = "drop") %>%
+    rename(sample_1 = pair_a, sample_2 = pair_b)
+}
+
+OPRA_day0_IBD <- tidy_ibdDat(OPRA_day0_IBD)
+
+save_output("OPRA_day0_IBD", file.path(rdata_dir, "Genetic_data/OPRA_day0_IBD.RData"))
+
+
+# 95th percentile of the background relatedness distribution
+q95 <- quantile(OPRA_day0_IBD$estimate, 0.95, na.rm = TRUE)
+q95
+
+```
+
+# Prepare the enrolment-first recurrence pairs for Pv3Rs
+
+```{r}
+
+### Build the Pv3Rs data input (y) for one patient
+#   - episodes ordered chronologically and named by Episode_Identifier
+#   - each episode is a named list of markers; NA if the marker has no data in that episode
+make_y_for_patient <- function(df, patient_id) {
+
+  d <- df[df$patientid == patient_id, ]
+  if (nrow(d) == 0) stop("No rows for that patient.")
+
+  sample_order <- d %>%
+    arrange(dayofobs) %>%
+    pull(Episode_Identifier) %>%
+    unique()
+
+  all_markers <- sort(unique(df$locus_new))
+
+  y <- lapply(sample_order, function(samp) {
+    d_samp <- d[d$Episode_Identifier == samp, ]
+    episode <- lapply(all_markers, function(marker) {
+      alleles <- unique(d_samp$allele_new[d_samp$locus_new == marker])
+      alleles <- alleles[!is.na(alleles)]
+      if (length(alleles) == 0) return(NA_character_)
+      as.character(alleles)
+    })
+    names(episode) <- all_markers
+    episode
+  })
+
+  names(y) <- sample_order
+  y
+}
+
+
+### Patients with a genotyped day 0 infection and a genotyped first recurrence (episode = 2)
+OPRA_sample_level <- OPRA %>%
+  distinct(patientid, sample_id, dayofobs, episode)
+
+OPRA_patients_day0_rec1 <- OPRA_sample_level %>%
+  group_by(patientid) %>%
+  summarise(
+    has_day0 = any(dayofobs == 0, na.rm = TRUE),
+    has_rec1 = any(episode == 2, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  filter(has_day0, has_rec1) %>%
+  pull(patientid)
+
+length(OPRA_patients_day0_rec1) # 133 patients
+
+
+### Patients with a first recurrence but no genetically-analysable day0-rec1 pair
+OPRA_ttoe_patients_firstrec <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(Censored == 0) %>%
+  distinct(patientid) %>%
+  pull(patientid)
+length(OPRA_ttoe_patients_firstrec) # 151 patients with a first recurrence
+
+OPRA_no_analysable_genetic_data <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(patientid %in% setdiff(OPRA_ttoe_patients_firstrec, OPRA_patients_day0_rec1))
+# n=18: n=1 not genotyped; n=12 first recurrence failed filtering; n=5 day 0 infection failed filtering
+
+# Patients with no recurrent infection sent for sequencing (no Sequencing_Center_ID at any recurrence)
+OPRA_master <- haven::read_dta(file.path(data_dir, "Master dataset plus parasite sample IDs - IMPROV and OPRA - first and last days and all recs.dta")) %>%
+  filter(sid == "VUSIG")
+
+OPRA_pts_no_rec_sequenced <- OPRA_master %>%
+  filter(dayofobs > 0,
+         patientid %in% OPRA_no_analysable_genetic_data$patientid) %>%
+  group_by(patientid) %>%
+  summarise(any_rec_sequenced = any(!is.na(Sequencing_Center_ID) & trimws(as.character(Sequencing_Center_ID)) != ""),
+            .groups = "drop") %>%
+  filter(!any_rec_sequenced) %>%
+  pull(patientid)
+length(OPRA_pts_no_rec_sequenced) # 1
+
+OPRA_no_analysable_genetic_data %>%
+  mutate(reason = if_else(patientid %in% OPRA_pts_no_rec_sequenced, "Not genotyped", "Failed filter")) %>%
+  count(rxarm_exp, reason)
+
+
+### Genetic data for the day0-rec1 pairs only
+OPRA_samples_day0_rec1 <- OPRA_sample_level %>%
+  filter(
+    patientid %in% OPRA_patients_day0_rec1,
+    dayofobs == 0 | episode == 2
+  ) %>%
+  select(patientid, sample_id)
+
+OPRA_day0_rec1 <- OPRA %>%
+  semi_join(OPRA_samples_day0_rec1, by = c("patientid", "sample_id"))
+
+n_distinct(OPRA_day0_rec1$patientid) # 133
+
+save_output("OPRA_day0_rec1", file.path(rdata_dir, "Genetic_data/OPRA_day0_rec1.RData"))
+
+
+### Pv3Rs data inputs (ys) for each patient with a day0-rec1 pair
+OPRA_ys_day0_rec1 <- lapply(OPRA_patients_day0_rec1, function(pid) {
+  make_y_for_patient(OPRA_day0_rec1, pid)
+})
+names(OPRA_ys_day0_rec1) <- OPRA_patients_day0_rec1
+
+save_output("OPRA_ys_day0_rec1", file.path(rdata_dir, "Genetic_data/OPRA_ys_day0_rec1.RData"))
+
+
+### Pv3Rs allele frequency input (fs)
+OPRA_fs <- lapply(
+  split(seq_len(nrow(OPRA_PAF_day0_smallrec)), OPRA_PAF_day0_smallrec$locus),
+  function(idx) {
+    v <- OPRA_PAF_day0_smallrec$freq[idx]
+    names(v) <- as.character(OPRA_PAF_day0_smallrec$allele[idx])
+    v
+  }
+)
+length(OPRA_fs) # 93
+
+save_output("OPRA_fs", file.path(rdata_dir, "Genetic_data/OPRA_fs.RData"))
+
+
+### Cumulative naive MOI across the day0-rec1 pair
+pt_nMOI_sum <- function(y) sum(Pv3Rs::determine_MOIs(y))
+
+pt_nMOI_OPRA_day0rec1 <- data.frame(
+  patientid = unique(OPRA_day0_rec1$patientid),
+  pt_nMOI_sum = sapply(unique(OPRA_day0_rec1$patientid), function(pid) {
+    pt_nMOI_sum(make_y_for_patient(OPRA_day0_rec1, pid))
+  }),
+  stringsAsFactors = FALSE
+)
+
+OPRA_day0_rec1 <- OPRA_day0_rec1 %>%
+  left_join(pt_nMOI_OPRA_day0rec1, by = "patientid")
+
+# Sample-level variables added to the Pv3Rs results
+OPRA_day0_rec1_sample_vars <- OPRA_day0_rec1 %>%
+  select(
+    patientid, sample_id, dayofobs, nloci, pvmicl, sitecat, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  ) %>%
+  distinct(patientid, sample_id, .keep_all = TRUE)
+
+```
+
+# Run Pv3Rs with uniform priors (genetic-only model)
+
+```{r}
+
+### Prior of 0 on recrudescence, 0.5 on relapse, and 0.5 on reinfection
+prior_no_C <- matrix(
+  c(0, 0.5, 0.5),
+  nrow = 1,
+  ncol = 3,
+  dimnames = list(NULL, c("C", "L", "I"))
+)
+
+
+### Run Pv3Rs on each day0-rec1 pair with a cumulative naive MOI <= 9
+# Checkpointing (when SAVE_OUTPUTS = TRUE): each patient's result is saved to
+# rdata_dir/Genetic_data/Pv3Rs_checkpoints/<checkpoint_name>/ as soon as it is computed, and
+# patients already saved there are loaded rather than recomputed. An interrupted run can
+# therefore be restarted without losing completed patients. Results are identical either way.
+# Delete the checkpoint folder to force a full recomputation (e.g. if the inputs change).
+# Errors are not checkpointed, so they are retried on a re-run.
+run_Pv3Rs_day0_rec1 <- function(prior_for_patient, checkpoint_name) {
+  checkpoint_dir <- file.path(rdata_dir, "Genetic_data/Pv3Rs_checkpoints", checkpoint_name)
+  if (SAVE_OUTPUTS) dir.create(checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+  results_all <- list()
+  for (pid in names(OPRA_ys_day0_rec1)) {
+    checkpoint_file <- file.path(checkpoint_dir, paste0(gsub("[^A-Za-z0-9_.-]", "_", pid), ".rds"))
+    if (SAVE_OUTPUTS && file.exists(checkpoint_file)) {
+      results_all[[pid]] <- readRDS(checkpoint_file)
+      next
+    }
+    y_obj <- OPRA_ys_day0_rec1[[pid]]
+    s <- pt_nMOI_sum(y_obj)
+    if (s > 9) {
+      message(sprintf("Skipping %s (sum min MOIs = %d > 9 — too expensive)", pid, s))
+      results_all[[pid]] <- list(skipped = TRUE, min_MOI_sum = s)
+    } else {
+      res <- tryCatch(
+        suppressWarnings(Pv3Rs::compute_posterior(
+          y = y_obj,
+          fs = OPRA_fs,
+          prior = prior_for_patient(pid),
+          progress.bar = FALSE
+        )),
+        error = function(e) list(error = conditionMessage(e))
+      )
+      results_all[[pid]] <- list(skipped = FALSE, min_MOI_sum = s, result = res)
+    }
+    is_error <- is.list(results_all[[pid]]$result) && !is.null(results_all[[pid]]$result$error)
+    if (SAVE_OUTPUTS && !is_error) saveRDS(results_all[[pid]], checkpoint_file)
+  }
+  results_all
+}
+
+if (RUN_Pv3Rs) {
+  tic()
+  OPRA_Pv3Rs_results_firstevent <- run_Pv3Rs_day0_rec1(function(pid) prior_no_C, "OPRA_uniform_priors")
+  toc()
+  save_output("OPRA_Pv3Rs_results_firstevent", file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_results_firstevent.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_results_firstevent.RData"))
+}
+
+table(sapply(OPRA_Pv3Rs_results_firstevent, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# 132 run, 1 skipped (cumulative nMOI of 10)
+
+
+### Extract the marginal posterior probabilities into a data frame
+extract_all_marginals <- function(results) {
+  map_dfr(names(results), function(pid) {
+    entry <- results[[pid]]
+    if (isTRUE(entry$skipped)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = "skipped"))
+    }
+    if (is.list(entry$result) && !is.null(entry$result$error)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = paste0("error: ", entry$result$error)))
+    }
+    res <- entry$result
+    if (is.null(res) || is.null(res$marg)) {
+      return(tibble(patientid = pid, episode = NA_character_, state = NA_character_, prob = NA_real_, note = "no_marg"))
+    }
+    as.data.frame(as.matrix(res$marg), stringsAsFactors = FALSE) %>%
+      tibble::rownames_to_column(var = "episode") %>%
+      pivot_longer(-episode, names_to = "state", values_to = "prob") %>%
+      mutate(patientid = pid, note = NA_character_) %>%
+      select(patientid, episode, state, prob, note)
+  })
+}
+
+OPRA_firstevent_marg_df <- extract_all_marginals(OPRA_Pv3Rs_results_firstevent)
+
+OPRA_Pv3Rs_probs_firstevent <- OPRA_firstevent_marg_df %>%
+  filter(!is.na(prob), state %in% c("L", "I")) %>%
+  select(-note) %>%
+  pivot_wider(names_from = state, values_from = prob) %>%
+  rename(
+    Episode_Identifier = episode,
+    Pv3Rs_only_prob_L = L,
+    Pv3Rs_only_prob_I = I
+  ) %>%
+  left_join(OPRA_day0_rec1_sample_vars, by = c("patientid", "Episode_Identifier")) %>%
+  arrange(patientid, dayofobs)
+
+
+### Pairs analysed under Pv3Rs by PQ group
+OPRA_firstevent_patient_run_status <- OPRA_firstevent_marg_df %>%
+  left_join(OPRA_day0_rec1 %>% distinct(patientid, PQ), by = "patientid") %>%
+  group_by(patientid, PQ) %>%
+  summarise(run = any(!is.na(prob)), .groups = "drop")
+
+OPRA_firstevent_patient_run_status %>%
+  group_by(PQ) %>%
+  summarise(
+    total_patients = n(),
+    patients_run   = sum(run),
+    prop_run       = patients_run / total_patients
+  )
+# no PQ: 103/104 run; PQ: 29/29 run
+
+# Patient(s) too computationally complex for Pv3Rs
+ids_not_run <- OPRA_firstevent_patient_run_status %>%
+  filter(!run) %>%
+  pull(patientid)
+
+```
+
+# Add the patients without a genetic model probability
+
+```{r}
+
+### Patients without a first recurrence (Censored = 1): patient-level rows only
+OPRA_no_rec1_pts <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(Censored == 1) %>%
+  select(patientid, rxarm_exp, PQ, Time_since_enrolment, episode, Episode_Identifier) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(OPRA_Pv3Rs_probs_firstevent %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L = NA_real_,
+    Pv3Rs_only_prob_I = NA_real_,
+    dayofobs = Time_since_enrolment,
+    sample_naive_MOI = NA_real_,
+    pt_nMOI_sum = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L, Pv3Rs_only_prob_I,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+OPRA_Pv3Rs_probs_firstevent_allpts <- bind_rows(
+  OPRA_Pv3Rs_probs_firstevent,
+  OPRA_no_rec1_pts
+)
+
+
+### Patients with a first recurrence but no genotyped day0-rec1 pair that passed filtering
+OPRA_rec1_pts_not_run <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(Censored == 0) %>%
+  select(patientid, rxarm_exp, PQ, Time_since_enrolment, episode, Episode_Identifier) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(OPRA_day0_rec1 %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L = NA_real_,
+    Pv3Rs_only_prob_I = NA_real_,
+    dayofobs = Time_since_enrolment,
+    sample_naive_MOI = NA_real_,
+    pt_nMOI_sum = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L, Pv3Rs_only_prob_I,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+stopifnot(!any(duplicated(OPRA_rec1_pts_not_run$patientid)))
+
+# Fill in sample_id, nloci and Episode_Identifier from the genetic data where available
+opra_firstevent_check <- OPRA %>%
+  group_by(patientid, dayofobs) %>%
+  summarise(
+    n_sample_id = n_distinct(sample_id[!is.na(sample_id)]),
+    n_nloci = n_distinct(nloci[!is.na(nloci)]),
+    .groups = "drop"
+  )
+stopifnot(!any(opra_firstevent_check$n_sample_id > 1 | opra_firstevent_check$n_nloci > 1))
+
+opra_firstevent_lookup <- OPRA %>%
+  group_by(patientid, dayofobs) %>%
+  summarise(
+    sample_id_from_opra = first(na.omit(sample_id)),
+    nloci_from_opra = first(na.omit(nloci)),
+    Episode_Identifier_from_opra = first(na.omit(Episode_Identifier)),
+    .groups = "drop"
+  )
+
+OPRA_rec1_pts_not_run <- OPRA_rec1_pts_not_run %>%
+  left_join(opra_firstevent_lookup, by = c("patientid", "dayofobs")) %>%
+  mutate(
+    sample_id = coalesce(sample_id, sample_id_from_opra),
+    nloci = coalesce(nloci, nloci_from_opra),
+    Episode_Identifier = coalesce(Episode_Identifier, Episode_Identifier_from_opra)
+  ) %>%
+  select(-sample_id_from_opra, -nloci_from_opra, -Episode_Identifier_from_opra)
+
+OPRA_Pv3Rs_probs_firstevent_allpts <- bind_rows(
+  OPRA_Pv3Rs_probs_firstevent_allpts,
+  OPRA_rec1_pts_not_run
+)
+
+
+### Patients with a genotyped day0-rec1 pair too computationally complex for Pv3Rs (cumulative nMOI > 9)
+OPRA_rec1_pts_noPv3Rs <- OPRA_day0_rec1 %>%
+  filter(pt_nMOI_sum > 9) %>%
+  select(patientid, rxarm_exp, PQ, pt_nMOI_sum) %>%
+  distinct(patientid, .keep_all = TRUE) %>%
+  anti_join(OPRA_Pv3Rs_probs_firstevent_allpts %>% distinct(patientid), by = "patientid") %>%
+  mutate(
+    sample_id = NA,
+    nloci = NA,
+    Pv3Rs_only_prob_L = NA_real_,
+    Pv3Rs_only_prob_I = NA_real_,
+    dayofobs = NA_real_,
+    episode = NA,
+    Episode_Identifier = NA,
+    sample_naive_MOI = NA_real_
+  ) %>%
+  select(
+    patientid, sample_id, Pv3Rs_only_prob_L, Pv3Rs_only_prob_I,
+    dayofobs, nloci, rxarm_exp, PQ,
+    episode, Episode_Identifier, sample_naive_MOI, pt_nMOI_sum
+  )
+
+OPRA_Pv3Rs_probs_firstevent_allpts <- bind_rows(
+  OPRA_Pv3Rs_probs_firstevent_allpts,
+  OPRA_rec1_pts_noPv3Rs
+)
+
+# Add the Censored variable (one row per patient)
+OPRA_Pv3Rs_probs_firstevent_allpts <- OPRA_Pv3Rs_probs_firstevent_allpts %>%
+  left_join(
+    Mod0_ThetaEstimates_OPRA_firstevent %>%
+      select(patientid, Censored) %>%
+      distinct(patientid, .keep_all = TRUE),
+    by = "patientid"
+  )
+
+```
+
+# Run Pv3Rs with time-to-recurrence priors (combined models)
+
+```{r}
+
+### One prior row per first recurrence: C = 0, L = TTE P(failure), I = TTE P(reinfection)
+OPRA_ttoe_recs <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(Censored == 0) %>%
+  arrange(patientid, Time_since_enrolment, Episode_Identifier) %>%
+  group_by(patientid)
+
+OPRA_prior_mats_firstevent <- OPRA_ttoe_recs %>%
+  group_map(~ {
+    prior_mat <- cbind(
+      C = rep(0, nrow(.x)),
+      L = .x$Relapse_mean_theta,
+      I = .x$ReInfection_mean_theta
+    )
+    rownames(prior_mat) <- .x$Episode_Identifier
+    prior_mat / rowSums(prior_mat)
+  })
+names(OPRA_prior_mats_firstevent) <- OPRA_ttoe_recs %>%
+  group_keys() %>%
+  pull(patientid)
+
+# Each patient's prior matrix should have exactly one row (one first recurrence)
+stopifnot(all(sapply(OPRA_prior_mats_firstevent[names(OPRA_ys_day0_rec1)], nrow) == 1))
+
+if (RUN_Pv3Rs) {
+  tic()
+  OPRA_Pv3Rs_results_firstevent_ttoepriors <- run_Pv3Rs_day0_rec1(function(pid) OPRA_prior_mats_firstevent[[pid]], "OPRA_TTE_priors")
+  toc()
+  save_output("OPRA_Pv3Rs_results_firstevent_ttoepriors", file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_results_firstevent_ttoepriors.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_results_firstevent_ttoepriors.RData"))
+}
+
+table(sapply(OPRA_Pv3Rs_results_firstevent_ttoepriors, function(x) if (isTRUE(x$skipped)) "skipped" else "done"))
+# 132 run, 1 skipped (cumulative nMOI of 10)
+
+
+OPRA_Pv3Rs_probs_firstevent_ttoepriors <- extract_all_marginals(OPRA_Pv3Rs_results_firstevent_ttoepriors) %>%
+  filter(!is.na(prob), state %in% c("L", "I")) %>%
+  select(-note) %>%
+  pivot_wider(names_from = state, values_from = prob) %>%
+  rename(
+    Episode_Identifier = episode,
+    Pv3Rs_ttoe_prob_L = L,
+    Pv3Rs_ttoe_prob_I = I
+  ) %>%
+  left_join(OPRA_day0_rec1_sample_vars, by = c("patientid", "Episode_Identifier")) %>%
+  arrange(patientid, dayofobs)
+
+
+# Add the patients without a combined model probability and the Censored variable
+OPRA_Pv3Rs_probs_firstevent_ttoepriors_allpts <- bind_rows(
+  OPRA_Pv3Rs_probs_firstevent_ttoepriors,
+  OPRA_no_rec1_pts,
+  OPRA_rec1_pts_not_run,
+  OPRA_rec1_pts_noPv3Rs
+) %>%
+  left_join(
+    Mod0_ThetaEstimates_OPRA_firstevent %>%
+      select(patientid, Censored) %>%
+      distinct(patientid, .keep_all = TRUE),
+    by = "patientid"
+  )
+
+```
+
+# Combine the TTE, Pv3Rs-only, and combined model probabilities
+
+```{r}
+
+OPRA_Pv3Rs_probs_firstevent_allmethods_allpts <- OPRA_Pv3Rs_probs_firstevent_allpts %>%
+  left_join(
+    Mod0_ThetaEstimates_OPRA_firstevent %>%
+      select(patientid, Episode_Identifier, ReInfection_mean_theta, Relapse_mean_theta, Relapse_025_theta, Relapse_975_theta),
+    by = c("patientid", "Episode_Identifier")
+  ) %>%
+  left_join(
+    OPRA_Pv3Rs_probs_firstevent_ttoepriors %>%
+      select(patientid, Episode_Identifier, Pv3Rs_ttoe_prob_L, Pv3Rs_ttoe_prob_I),
+    by = c("patientid", "Episode_Identifier")
+  ) %>%
+  relocate(Relapse_mean_theta, ReInfection_mean_theta, .before = Pv3Rs_only_prob_L) %>%
+  relocate(Pv3Rs_ttoe_prob_L, Pv3Rs_ttoe_prob_I, .after = Pv3Rs_only_prob_I)
+
+save_output("OPRA_Pv3Rs_probs_firstevent_allmethods_allpts", file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods_allpts.RData"))
+
+# First recurrences only
+OPRA_Pv3Rs_probs_firstevent_allmethods <- OPRA_Pv3Rs_probs_firstevent_allmethods_allpts %>%
+  filter(Censored == 0)
+
+
+### Results: first recurrences with genetic-only P(failure) >= 0.5 that also have P(failure) >= 0.95
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_Pv3Rs_only_ge05 = sum(Pv3Rs_only_prob_L >= 0.5, na.rm = TRUE),
+    n_Pv3Rs_only_ge95 = sum(Pv3Rs_only_prob_L >= 0.95, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+# Relatedness between enrolment and first recurrent infections (Dcifer)
+
+```{r}
+
+### %IBD for the n=133 day0-rec1 pairs (n=1 pair more than analysed under Pv3Rs)
+
+OPRA_day0_rec1_dcifer <- OPRA_day0_rec1 %>%
+  select(
+    sampleID = Episode_Identifier,
+    locus    = locus_new,
+    allele   = allele_new
+  )
+
+dsmp <- formatDat(OPRA_day0_rec1_dcifer, svar = "sampleID", lvar = "locus", avar = "allele")
+coi  <- getCOI(dsmp, lrank = 1)
+
+# Match the day0-rec1 alleles to the precomputed PAFs (afreq from the day 0 relatedness chunk)
+matched_OPRA_afreq <- matchAfreq(dsmp, afreq)
+
+tic()
+ibd_all <- ibdDat(matched_OPRA_afreq$dsmp, coi, matched_OPRA_afreq$afreq,
+                  pval = TRUE, confint = TRUE,
+                  rnull = 0, alpha = 0.05, nr = 1000)
+toc()
+
+OPRA_day0_rec1_IBD <- tidy_ibdDat(ibd_all)
+
+
+### Keep only within-patient day0-rec1 comparisons
+OPRA_sample_map <- OPRA_day0_rec1 %>%
+  distinct(Episode_Identifier, patientid, episode) %>%
+  rename(sampleID = Episode_Identifier)
+
+OPRA_day0_rec1_IBD <- OPRA_day0_rec1_IBD %>%
+  left_join(OPRA_sample_map, by = c("sample_1" = "sampleID")) %>%
+  rename(patient_1 = patientid, episode_1 = episode) %>%
+  left_join(OPRA_sample_map, by = c("sample_2" = "sampleID")) %>%
+  rename(patient_2 = patientid, episode_2 = episode) %>%
+  filter(patient_1 == patient_2) %>%
+  filter(
+    (episode_1 == 1 & episode_2 == 2) |
+    (episode_1 == 2 & episode_2 == 1)
+  ) %>%
+  rename(
+    patientid    = patient_1,
+    IBD_estimate = estimate
+  ) %>%
+  select(-episode_1, -episode_2, -patient_2)
+
+
+### Add the probabilities and patient-level variables
+OPRA_day0_rec1_IBD <- OPRA_day0_rec1_IBD %>%
+  left_join(
+    OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+      select(
+        patientid,
+        Relapse_mean_theta, ReInfection_mean_theta,
+        Pv3Rs_only_prob_L, Pv3Rs_only_prob_I,
+        Pv3Rs_ttoe_prob_L, Pv3Rs_ttoe_prob_I,
+        dayofobs, nloci, pvmicl,
+        sitecat, rxarm_exp, PQ,
+        sample_naive_MOI, pt_nMOI_sum
+      ),
+    by = "patientid"
+  )
+
+# Fill in the TTE variables for the patient(s) not run through Pv3Rs
+mod0_fill <- Mod0_ThetaEstimates_OPRA_firstevent %>%
+  filter(patientid %in% ids_not_run) %>%
+  transmute(
+    patientid,
+    rxarm_exp,
+    PQ,
+    dayofobs = Time_since_enrolment,
+    ReInfection_mean_theta,
+    Relapse_mean_theta
+  )
+
+OPRA_day0_rec1_IBD <- OPRA_day0_rec1_IBD %>%
+  left_join(mod0_fill, by = "patientid", suffix = c("", "_mod0")) %>%
+  mutate(
+    rxarm_exp = if_else(patientid %in% ids_not_run, rxarm_exp_mod0, rxarm_exp),
+    PQ = if_else(patientid %in% ids_not_run, PQ_mod0, PQ),
+    dayofobs = if_else(patientid %in% ids_not_run, dayofobs_mod0, dayofobs),
+    ReInfection_mean_theta = if_else(patientid %in% ids_not_run, ReInfection_mean_theta_mod0, ReInfection_mean_theta),
+    Relapse_mean_theta = if_else(patientid %in% ids_not_run, Relapse_mean_theta_mod0, Relapse_mean_theta)
+  ) %>%
+  select(-ends_with("_mod0"))
+
+nrow(OPRA_day0_rec1_IBD) # 133
+
+save_output("OPRA_day0_rec1_IBD", file.path(rdata_dir, "Genetic_data/OPRA_day0_rec1_IBD.RData"))
+
+
+### Results/Methods: combined model P(failure) < 0.5 but %IBD >= 95th percentile of the background distribution
+### (possible genetic model misspecification; OPRA contributes 2 of the 9 cases)
+OPRA_day0_rec1_IBD %>%
+  filter(!is.na(Pv3Rs_ttoe_prob_L), !is.na(IBD_estimate)) %>%
+  group_by(PQ) %>%
+  summarise(
+    n = n(),
+    n_pfail_ge05_ibd_ge_q95 = sum(Pv3Rs_ttoe_prob_L >= 0.5 & IBD_estimate >= q95),
+    n_pfail_ge05_ibd_lt_q95 = sum(Pv3Rs_ttoe_prob_L >= 0.5 & IBD_estimate < q95),
+    n_pfail_lt05_ibd_ge_q95 = sum(Pv3Rs_ttoe_prob_L < 0.5 & IBD_estimate >= q95),
+    n_pfail_lt05_ibd_lt_q95 = sum(Pv3Rs_ttoe_prob_L < 0.5 & IBD_estimate < q95),
+    .groups = "drop"
+  ) %>%
+  as.data.frame()
+
+```
+
+# Patient-level data for the weighted survival analyses
+
+```{r}
+
+### One row per patient: time to first P. vivax recurrence or censoring, Censored, and the final P(failure):
+###   - combined model P(failure) if the pair was analysed under Pv3Rs
+###   - otherwise the TTE model P(failure)
+###   - NA if censored (no first recurrence)
+### Loaded by Treatment_Efficacy_Analysis/CIR_Analysis_OPRA_IE_firstevent_bootstrap*.Rmd
+
+OPRA_KM_analysis <- OPRA_Pv3Rs_probs_firstevent_ttoepriors_allpts %>%
+  select(-Pv3Rs_only_prob_L, -Pv3Rs_only_prob_I) %>%
+  left_join(
+    Mod0_ThetaEstimates_OPRA_firstevent %>%
+      select(patientid, ReInfection_mean_theta, Relapse_mean_theta),
+    by = "patientid"
+  )
+stopifnot(!any(is.na(OPRA_KM_analysis$ReInfection_mean_theta)))
+
+# Fill in episode, time and Episode_Identifier for the patient(s) not run through Pv3Rs
+OPRA_KM_analysis <- OPRA_KM_analysis %>%
+  left_join(
+    Mod0_ThetaEstimates_OPRA_firstevent %>%
+      select(patientid,
+             episode_ref = episode,
+             dayofobs_ref = Time_since_enrolment,
+             Episode_Identifier_ref = Episode_Identifier),
+    by = "patientid"
+  ) %>%
+  mutate(
+    episode = coalesce(episode, episode_ref),
+    dayofobs = coalesce(dayofobs, dayofobs_ref),
+    Episode_Identifier = coalesce(Episode_Identifier, Episode_Identifier_ref)
+  ) %>%
+  select(-ends_with("_ref")) %>%
+  mutate(
+    final_prob_failure = case_when(
+      Censored == 1 ~ as.numeric(NA),
+      Censored == 0 & !is.na(Pv3Rs_ttoe_prob_L) ~ Pv3Rs_ttoe_prob_L,
+      Censored == 0 &  is.na(Pv3Rs_ttoe_prob_L) ~ Relapse_mean_theta,
+      TRUE ~ as.numeric(NA)
+    ),
+    PQ = factor(PQ, levels = c(0, 1), labels = c("No primaquine", "Primaquine")),
+    event = if_else(Censored == 0, 1, 0)
+  )
+
+OPRA_KM_analysis_for_pooling <- OPRA_KM_analysis %>%
+  mutate(
+    study = "OPRA",
+    PQ = recode(PQ, "Primaquine" = "Low-dose primaquine")
+  ) %>%
+  select(study, everything())
+
+save_output("OPRA_KM_analysis_for_pooling", file.path(rdata_dir, "CIR_analysis/OPRA_KM_analysis_for_pooling.RData"))
+
+```
+
+# Final probability dataset
+
+```{r}
+
+### Fill in the TTE variables for the patient(s) not run through Pv3Rs and add the %IBD estimates
+### Loaded by the Figures/, Descriptive analyses/ and sensitivity analysis files
+
+fill_missing_by_patientid <- function(main_df, mod0_df) {
+  mod0_small <- mod0_df %>%
+    distinct(patientid, .keep_all = TRUE) %>%
+    transmute(
+      patientid,
+      Relapse_mean_theta,
+      ReInfection_mean_theta,
+      dayofobs = Time_to_event,
+      Relapse_025_theta,
+      Relapse_975_theta
+    )
+
+  main_df %>%
+    left_join(mod0_small, by = "patientid", suffix = c("", "_mod0")) %>%
+    mutate(
+      Relapse_mean_theta      = coalesce(Relapse_mean_theta, Relapse_mean_theta_mod0),
+      ReInfection_mean_theta  = coalesce(ReInfection_mean_theta, ReInfection_mean_theta_mod0),
+      dayofobs                = coalesce(dayofobs, dayofobs_mod0),
+      Relapse_025_theta       = coalesce(Relapse_025_theta, Relapse_025_theta_mod0),
+      Relapse_975_theta       = coalesce(Relapse_975_theta, Relapse_975_theta_mod0)
+    ) %>%
+    select(-ends_with("_mod0"))
+}
+
+OPRA_Pv3Rs_probs_firstevent_allmethods <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  fill_missing_by_patientid(Mod0_ThetaEstimates_OPRA_firstevent) %>%
+  left_join(
+    OPRA_day0_rec1_IBD %>%
+      select(patientid, IBD_estimate, CI_lower, CI_upper),
+    by = "patientid"
+  )
+
+save_output("OPRA_Pv3Rs_probs_firstevent_allmethods", file.path(rdata_dir, "Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods.RData"))
+
+```
+
+# Timing of first treatment failures
+
+```{r}
+
+### Final P(failure): combined model P(failure), or TTE P(failure) if unavailable
+OPRA_Pv3Rs_probs_firstevent_allmethods <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  mutate(final_prob_failure = coalesce(Pv3Rs_ttoe_prob_L, Relapse_mean_theta))
+
+# Number of first recurrences with final P(failure) >= 0.5, and when they occurred
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    n_first_recs = n(),
+    n_pfail_ge05 = sum(final_prob_failure >= 0.5, na.rm = TRUE),
+    n_pfail_ge05_before120 = sum(final_prob_failure >= 0.5 & dayofobs < 120, na.rm = TRUE),
+    n_pfail_ge05_120plus = sum(final_prob_failure >= 0.5 & dayofobs >= 120, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Results: share of the total failure probability assigned to first recurrences by day 120
+OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  group_by(PQ) %>%
+  summarise(
+    total_failure_mass = sum(final_prob_failure, na.rm = TRUE),
+    failure_mass_before120 = sum(final_prob_failure[dayofobs < 120], na.rm = TRUE),
+    percentage_failure_mass_before120 = 100 * failure_mass_before120 / total_failure_mass,
+    .groups = "drop"
+  )
+# no PQ: 86%; low-dose PQ: 76%
+
+```
+
+# Pv3Rs false-failure analysis
+
+```{r}
+
+### How much does the mean P(failure) across pairs of enrolment infections from different patients (certain non-failures) exceed the mean minimum (irreducible) P(failure) under Pv3Rs?
+###   - 1000 randomly selected pairs of enrolment infections with a cumulative nMOI <= 9
+###   - prior on recrudescence = 0, so P(failure) = P(L) = 1 - P(I)
+###   - minimum P(failure) for a pair = 1 - maximum possible P(I) given its nMOIs (maxima_cumnMOI9.RData from Pv3Rs_maxima_cumnMOI9.Rmd)
+### Written using Aimee Taylor's script as a reference.
+
+tot_MOI_lim <- 9
+
+
+### Naive MOI of each enrolment infection = maximum number of distinct alleles at any locus
+OPRA_day0_infection_data <- OPRA_day0 %>%
+  mutate(infection_id = paste(patientid, sample_id, sep = "__"))
+
+OPRA_day0_infection_nMOI <- OPRA_day0_infection_data %>%
+  group_by(infection_id, patientid, sample_id, locus_new) %>%
+  summarise(n_alleles = n_distinct(allele_new), .groups = "drop") %>%
+  group_by(infection_id, patientid, sample_id) %>%
+  summarise(nMOI = max(n_alleles), .groups = "drop")
+
+nrow(OPRA_day0_infection_nMOI) # 360
+table(OPRA_day0_infection_nMOI$nMOI)
+
+save_output("OPRA_day0_infection_nMOI", file.path(rdata_dir, "Genetic_data/OPRA_day0_infection_nMOI_MOItot9.RData"))
+
+
+### All pairs of enrolment infections with cumulative nMOI <= 9, then a random 1000
+OPRA_day0_pairs <- combn(seq_len(nrow(OPRA_day0_infection_nMOI)), 2)
+
+pair_nMOI <-
+  OPRA_day0_infection_nMOI$nMOI[OPRA_day0_pairs[1, ]] +
+  OPRA_day0_infection_nMOI$nMOI[OPRA_day0_pairs[2, ]]
+
+keep_pair <- pair_nMOI <= tot_MOI_lim
+OPRA_day0_pairs <- OPRA_day0_pairs[, keep_pair, drop = FALSE]
+pair_nMOI <- pair_nMOI[keep_pair]
+ncol(OPRA_day0_pairs) # 64,606 qualifying pairs
+
+set.seed(20260817)
+sampled_pair_indices <- sample(seq_len(ncol(OPRA_day0_pairs)), size = 1000, replace = FALSE)
+
+OPRA_day0_pairs <- OPRA_day0_pairs[, sampled_pair_indices, drop = FALSE]
+pair_nMOI <- pair_nMOI[sampled_pair_indices]
+table(pair_nMOI)
+
+save_output(c("OPRA_day0_pairs", "pair_nMOI"), file.path(rdata_dir, "Genetic_data/OPRA_day0_pairs_1000_MOItot9.RData"))
+
+
+### Pv3Rs data input for each enrolment infection
+make_y_episode <- function(infection_id_i, OPRA_day0_infection_data, loci) {
+  dat <- OPRA_day0_infection_data %>%
+    filter(.data$infection_id == infection_id_i)
+  setNames(
+    lapply(loci, function(locus_i) {
+      alleles <- dat %>%
+        filter(.data$locus_new == locus_i) %>%
+        pull(.data$allele_new)
+      if (length(alleles) > 0) unique(alleles) else NA
+    }),
+    loci
+  )
+}
+
+loci <- sort(unique(OPRA_day0_infection_data$locus_new))
+
+if (Run_probs) {
+  ys_individual <- lapply(
+    OPRA_day0_infection_nMOI$infection_id,
+    function(infection_id) {
+      list(make_y_episode(infection_id, OPRA_day0_infection_data, loci))
+    }
+  )
+  save_output(c("ys_individual", "loci"), file.path(rdata_dir, "Genetic_data/ys_individual_OPRA_day0.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/ys_individual_OPRA_day0.RData"))
+}
+
+# Check the nMOI calculation agrees with Pv3Rs::determine_MOIs()
+stopifnot(all(
+  OPRA_day0_infection_nMOI$nMOI == sapply(ys_individual, function(y) Pv3Rs::determine_MOIs(y)[1])
+))
+
+
+### Pv3Rs posterior probabilities for the 1000 pairs (uniform L/I priors), in chunks of 50
+pair_names <- paste0(
+  OPRA_day0_infection_nMOI$infection_id[OPRA_day0_pairs[1, ]],
+  "_vs_",
+  OPRA_day0_infection_nMOI$infection_id[OPRA_day0_pairs[2, ]]
+)
+
+if (Run_probs) {
+
+  chunk_size <- 50
+  n_pairs <- ncol(OPRA_day0_pairs)
+
+  # Completed chunks are saved here (when SAVE_OUTPUTS = TRUE) so an interrupted run can resume
+  checkpoint_dir <- file.path(rdata_dir, "Genetic_data/OPRA_probs_chunks_noC_MOItot9_random1000_seed20260817")
+  if (SAVE_OUTPUTS) dir.create(checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+
+  probs <- matrix(
+    NA_real_,
+    nrow = n_pairs,
+    ncol = 3,
+    dimnames = list(pair_names, c("C", "L", "I"))
+  )
+
+  tic()
+  for (start in seq(1, n_pairs, by = chunk_size)) {
+
+    end <- min(start + chunk_size - 1, n_pairs)
+    checkpoint_file <- file.path(checkpoint_dir, sprintf("probs_%05d_%05d.RData", start, end))
+
+    if (file.exists(checkpoint_file)) {
+      message("Loading completed chunk: pairs ", start, "-", end)
+      load(checkpoint_file)
+      stopifnot(nrow(probs_chunk) == end - start + 1, ncol(probs_chunk) == 3)
+      probs[start:end, ] <- probs_chunk
+      rm(probs_chunk)
+      next
+    }
+
+    message("Running pairs ", start, "-", end, " of ", n_pairs)
+
+    probs_chunk <- t(sapply(seq.int(start, end), function(i) {
+      y <- list(
+        ys_individual[[OPRA_day0_pairs[1, i]]][[1]],
+        ys_individual[[OPRA_day0_pairs[2, i]]][[1]]
+      )
+      names(y) <- c("1", "2")
+      suppressMessages(
+        Pv3Rs::compute_posterior(y, fs = OPRA_fs, prior = prior_no_C)$marg[1, ]
+      )
+    }))
+
+    save_output("probs_chunk", checkpoint_file)
+    probs[start:end, ] <- probs_chunk
+    rm(probs_chunk)
+    gc()
+  }
+  toc()
+
+  save_output("probs", file.path(rdata_dir, "Genetic_data/probs_OPRA_day0_random1000_noC_MOItot9_seed20260817.RData"))
+
+} else {
+  load(file.path(rdata_dir, "Genetic_data/probs_OPRA_day0_random1000_noC_MOItot9_seed20260817.RData"))
+}
+
+stopifnot(
+  nrow(probs) == ncol(OPRA_day0_pairs),
+  all(rownames(probs) == pair_names),
+  all(!is.na(probs[, "I"]))
+)
+
+
+### Minimum (irreducible) P(failure) for each pair given its nMOIs
+if (Run_min_prob) {
+  load(file.path(rdata_dir, "Genetic_data/maxima_cumnMOI9.RData"))
+
+  MOI_key <- paste0(
+    OPRA_day0_infection_nMOI$nMOI[OPRA_day0_pairs[1, ]],
+    OPRA_day0_infection_nMOI$nMOI[OPRA_day0_pairs[2, ]]
+  )
+  stopifnot(all(MOI_key %in% colnames(maxima)))
+
+  min_probs <- 1 - maxima["I_with", MOI_key]
+
+  save_output("min_probs", file.path(rdata_dir, "Genetic_data/min_probs_OPRA_day0_random1000_noC_MOItot9_seed20260817.RData"))
+} else {
+  load(file.path(rdata_dir, "Genetic_data/min_probs_OPRA_day0_random1000_noC_MOItot9_seed20260817.RData"))
+}
+
+stopifnot(length(min_probs) == ncol(OPRA_day0_pairs), all(!is.na(min_probs)))
+
+
+### Results of the Pv3Rs false-failure analysis
+actual_failure_prob <- 1 - probs[, "I"]
+
+mean_actual_failure <- mean(actual_failure_prob)  # mean false failure probability
+mean_min_failure    <- mean(min_probs)            # mean irreducible false failure probability
+mean_excess_failure <- mean_actual_failure - mean_min_failure
+
+cat("Number of pairs of enrolment infections:", ncol(OPRA_day0_pairs), "\n")
+cat("Mean irreducible false failure probability:", round(100 * mean_min_failure, 1), "%\n")       # 16.8%
+cat("Mean false failure probability:", round(100 * mean_actual_failure, 1), "%\n")                 # 17.1%
+cat("Excess mean false failure probability:", round(100 * mean_excess_failure, 1), "percentage points\n") # 0.3
+
+failure_comparison_results <- data.frame(
+  pair = pair_names,
+  cumulative_nMOI = pair_nMOI,
+  actual_P_failure = actual_failure_prob,
+  theoretical_min_P_failure = min_probs,
+  excess_P_failure = actual_failure_prob - min_probs
+)
+
+save_output(
+  c("failure_comparison_results", "mean_actual_failure", "mean_min_failure", "mean_excess_failure"),
+  file.path(rdata_dir, "Genetic_data/failure_comparison_results_OPRA_day0_MOItot9_random1000.RData")
+)
+
+```

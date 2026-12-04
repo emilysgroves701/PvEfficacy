@@ -1,0 +1,231 @@
+---
+title: "PAF estimates for selected markers"
+author: "Emily Groves"
+date: "2026-08-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the parasite population allele frequencies (PAFs) for OPRA, IE Arba Minch, and IE Metahara day0 infections
+
+```{r}
+
+load("../RData/Genetic_data/OPRA_PAF_day0_smallrec.RData")
+load("../RData/Genetic_data/IE_AM_PAF_day0_smallrec.RData")
+load("../RData/Genetic_data/IE_MH_PAF_day0_smallrec.RData")
+
+load("../RData/Genetic_data/moire_results_OPRA_day0.RData")
+load("../RData/Genetic_data/moire_results_IE_AM_day0.RData")
+load("../RData/Genetic_data/moire_results_IE_MH_day0.RData")
+
+```
+
+# Extract the MOIRE outputs
+
+```{r}
+
+allele_freq_summary_OPRA_day0 <- moire::summarize_allele_freqs(moire_results_OPRA_day0)
+allele_freq_summary_IE_AM_day0 <- moire::summarize_allele_freqs(moire_results_IE_AM_day0)
+allele_freq_summary_IE_MH_day0 <- moire::summarize_allele_freqs(moire_results_IE_MH_day0)
+
+```
+
+# Count the no. of alleles observed per locus for each setting
+
+```{r}
+
+bind_rows(
+  IE_AM_PAF_day0_smallrec %>%
+    mutate(dataset = "IE_AM"),
+  IE_MH_PAF_day0_smallrec %>%
+    mutate(dataset = "IE_MH"),
+  OPRA_PAF_day0_smallrec %>%
+    mutate(dataset = "OPRA")
+) %>%
+  group_by(dataset, locus) %>%
+  summarise(n_alleles = n_distinct(allele), .groups = "drop") %>%
+  tidyr::pivot_wider(
+    names_from = dataset,
+    values_from = n_alleles
+  )
+
+```
+
+# Calculate the mean no. alleles observed at each locus across the 3 settings
+# Select out the 9 loci with the highest average no. distinct alleles, and the 9 loci with the lowest average no. of distinct alleles
+
+```{r}
+
+# Find the mean and SD of the no. of alleles per locus across the 3 settings
+allele_counts <- bind_rows(
+  IE_AM_PAF_day0_smallrec %>% mutate(dataset = "IE_AM"),
+  IE_MH_PAF_day0_smallrec %>% mutate(dataset = "IE_MH"),
+  OPRA_PAF_day0_smallrec %>% mutate(dataset = "OPRA")
+) %>%
+  group_by(dataset, locus) %>%
+  summarise(n_alleles = n_distinct(allele), .groups = "drop") %>%
+  pivot_wider(
+    names_from = dataset,
+    values_from = n_alleles
+  ) %>%
+  mutate(
+    mean_alleles = rowMeans(across(c(IE_AM, IE_MH, OPRA))),
+    sd_alleles = apply(across(c(IE_AM, IE_MH, OPRA)), 1, sd)
+  )
+
+
+
+
+# 1) Look at loci present in all 3 datasets
+common_loci <- Reduce(
+  intersect,
+  list(
+    unique(OPRA_PAF_day0_smallrec$locus),
+    unique(IE_AM_PAF_day0_smallrec$locus),
+    unique(IE_MH_PAF_day0_smallrec$locus)
+  )
+)
+
+# 2) Count distinct alleles per locus within each dataset,
+#    but only for loci present in all 3. Make sure >1 allele seen in each setting for the bottom9
+allele_counts_common <- bind_rows(
+  OPRA_PAF_day0_smallrec  %>% mutate(setting = "OPRA"),
+  IE_AM_PAF_day0_smallrec %>% mutate(setting = "IE_AM"),
+  IE_MH_PAF_day0_smallrec %>% mutate(setting = "IE_MH")
+) %>%
+  filter(locus %in% common_loci) %>%
+  group_by(setting, locus) %>%
+  summarise(n_alleles = n_distinct(allele), .groups = "drop") %>%
+  pivot_wider(names_from = setting, values_from = n_alleles) %>%
+  filter(!if_any(c(OPRA, IE_AM, IE_MH), is.na)) %>%
+  mutate(mean_n_alleles = rowMeans(across(c(OPRA, IE_AM, IE_MH))))
+
+# 3) Pick top 9 and bottom 9 from the shared loci only
+top9_loci <- allele_counts_common %>%
+  arrange(desc(mean_n_alleles)) %>%
+  slice_head(n = 9) %>%
+  pull(locus)
+
+bottom9_loci <- allele_counts_common %>%
+  filter(OPRA > 1, IE_AM > 1, IE_MH > 1) %>%
+  arrange(mean_n_alleles) %>%
+  slice_head(n = 9) %>%
+  pull(locus)
+
+```
+
+# Plot
+
+```{r}
+
+#------------------------------------------------------------
+# Combine the three MOIRE allele freq summary outputs into one long table
+#------------------------------------------------------------
+allele_freq_summary_all <- bind_rows(
+  OPRA  = allele_freq_summary_OPRA_day0,
+  IE_AM = allele_freq_summary_IE_AM_day0,
+  IE_MH = allele_freq_summary_IE_MH_day0,
+  .id = "setting"
+) %>%
+  mutate(
+    setting = factor(setting, levels = c("OPRA", "IE_AM", "IE_MH"))
+  )
+
+#------------------------------------------------------------
+# Helper to make one 9-locus panel for a given setting
+#------------------------------------------------------------
+make_locus_panel <- function(df, loci, panel_tag) {
+
+  df2 <- df %>%
+    filter(locus %in% loci) %>%
+    mutate(
+      locus = factor(locus, levels = loci),
+      allele = factor(allele, levels = sort(unique(allele)))
+    )
+
+  ggplot(df2, aes(x = allele, y = post_allele_freqs_mean)) +
+    geom_pointrange(
+      aes(ymin = post_allele_freqs_lower,
+          ymax = post_allele_freqs_upper),
+      linewidth = 0.3,
+      fatten = 1
+    ) +
+    facet_wrap(~ locus, ncol = 3, scales = "free_x") +
+    scale_y_continuous(
+      limits = c(0, 1),
+      breaks = seq(0, 1, 0.25),
+      expand = expansion(mult = c(0.02, 0.05))
+    ) +
+    labs(x = "Allele", y = "Posterior mean allele frequency (95%CrI)") +
+    theme_bw(base_size = 11) +
+    theme(
+      plot.tag.position = c(0, 1),
+      plot.tag = element_text(face = "bold", size = 12),
+      strip.text = element_text(size = 9),
+      axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1, size = 8),
+      axis.text.y = element_text(size = 9),
+      axis.title = element_text(size = 10),
+      panel.spacing = unit(0.7, "lines"),
+      plot.margin = margin(5.5, 5.5, 5.5, 5.5)
+    ) +
+    labs(tag = panel_tag)
+}
+
+#------------------------------------------------------------
+# 4) Build the six panels
+#    Top row = top 9 loci
+#    Bottom row = bottom 9 loci
+#    Columns = OPRA, IE_AM, IE_MH
+#------------------------------------------------------------
+p_a1 <- make_locus_panel(filter(allele_freq_summary_all, setting == "OPRA"),  top9_loci,   "a1")
+p_b1 <- make_locus_panel(filter(allele_freq_summary_all, setting == "IE_AM"), top9_loci,   "b1")
+p_c1 <- make_locus_panel(filter(allele_freq_summary_all, setting == "IE_MH"), top9_loci,   "c1")
+
+p_a2 <- make_locus_panel(filter(allele_freq_summary_all, setting == "OPRA"),  bottom9_loci, "a2")
+p_b2 <- make_locus_panel(filter(allele_freq_summary_all, setting == "IE_AM"), bottom9_loci, "b2")
+p_c2 <- make_locus_panel(filter(allele_freq_summary_all, setting == "IE_MH"), bottom9_loci, "c2")
+
+#------------------------------------------------------------
+# 5) Combine into final figure
+#------------------------------------------------------------
+final_plot <-
+  (p_a1 | p_b1 | p_c1) /
+  (p_a2 | p_b2 | p_c2) +
+  plot_layout(guides = "collect")
+
+final_plot
+
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IEAM_IEMH_PAF_distributions.png", plot = final_plot, width = 20, height = 12, dpi = 300, bg = "white")
+
+```
+

@@ -1,0 +1,547 @@
+---
+title: "Probability of Rx failure vs time"
+author: "Emily Groves"
+date: "2026-08-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+
+```
+
+# Load the required data
+
+```{r}
+
+# OPRA
+load("../RData/Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods.RData")
+load("../RData/TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData")
+
+# IMPROV Ethiopia
+load("../RData/Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods.RData")
+load("../RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData")
+
+```
+
+# If the following variables are missing in Pv3Rs_probs_firstevent_allmethods, replace them from MOD0_theta_estimates
+
+```{r}
+
+# Relapse_mean_theta
+# ReInfection_mean_theta
+# dayofobs
+# Relapse_025_theta
+# Relapse_975_theta
+
+
+fill_missing_by_patientid <- function(main_df, mod0_df) {
+
+  mod0_small <- mod0_df %>%
+    distinct(patientid, .keep_all = TRUE) %>%
+    transmute(
+      patientid,
+      Relapse_mean_theta,
+      ReInfection_mean_theta,
+      dayofobs = Time_to_event,
+      Relapse_025_theta,
+      Relapse_975_theta
+    )
+
+  out <- main_df %>%
+    left_join(mod0_small, by = "patientid", suffix = c("", "_mod0")) %>%
+    mutate(
+      Relapse_mean_theta      = coalesce(Relapse_mean_theta, Relapse_mean_theta_mod0),
+      ReInfection_mean_theta  = coalesce(ReInfection_mean_theta, ReInfection_mean_theta_mod0),
+      dayofobs                = coalesce(dayofobs, dayofobs_mod0),
+      Relapse_025_theta       = coalesce(Relapse_025_theta, Relapse_025_theta_mod0),
+      Relapse_975_theta       = coalesce(Relapse_975_theta, Relapse_975_theta_mod0)
+    ) %>%
+    select(-ends_with("_mod0"))
+
+  out
+}
+
+# OPRA
+OPRA_Pv3Rs_probs_firstevent_allmethods <-
+  fill_missing_by_patientid(
+    OPRA_Pv3Rs_probs_firstevent_allmethods,
+    Mod0_ThetaEstimates_OPRA_firstevent
+  )
+
+# IE
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <-
+  fill_missing_by_patientid(
+    IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods,
+    Mod0_ThetaEstimates_IE_firstevent
+  )
+
+```
+
+# Make the 4 panelled plot
+
+```{r}
+
+#----------------------------
+# 1) Generic prep function
+#----------------------------
+prep_relapse_df <- function(df, prob_cols, pq_labels) {
+  df %>%
+    mutate(
+      PQ_group = factor(PQ, levels = c(0, 1), labels = pq_labels),
+      x_min = pmin(!!!rlang::syms(prob_cols), na.rm = TRUE),
+      x_max = pmax(!!!rlang::syms(prob_cols), na.rm = TRUE)
+    ) %>%
+    select(
+      patientid, sample_id, PQ_group, dayofobs,
+      all_of(prob_cols),
+      x_min, x_max
+    ) %>%
+    pivot_longer(
+      cols = all_of(prob_cols),
+      names_to = "method",
+      values_to = "prob"
+    ) %>%
+    mutate(
+      method = factor(method, levels = prob_cols),
+      x_plot = dayofobs
+    )
+}
+
+#----------------------------
+# 2) Generic plotting function
+#----------------------------
+make_relapse_plot <- function(df, plot_title, method_levels, method_labels, method_colours, x_max) {
+
+  ggplot() +
+    geom_segment(
+      data = df %>%
+        group_by(patientid) %>%
+        summarise(
+          dayofobs = first(dayofobs),
+          x_min = first(x_min),
+          x_max = first(x_max),
+          .groups = "drop"
+        ),
+      aes(x = dayofobs, xend = dayofobs, y = x_min, yend = x_max),
+      inherit.aes = FALSE,
+      colour = "grey70",
+      linewidth = 0.4,
+      alpha = 0.6
+    ) +
+    geom_point(
+      data = df %>% filter(method != method_levels[3]),
+      aes(x = x_plot, y = prob, colour = method, alpha = method),
+      shape = 16,
+      size = 2,
+      na.rm = TRUE
+    ) +
+    geom_point(
+      data = df %>% filter(method == method_levels[3]),
+      aes(x = x_plot, y = prob, colour = method, alpha = method),
+      shape = 4,
+      size = 1.5,
+      stroke = 1.1,
+      na.rm = TRUE
+    ) +
+    scale_alpha_manual(
+      values = setNames(c(0.4, 0.5, 0.5), method_levels),
+      guide = "none"
+    ) +
+    scale_colour_manual(
+      values = method_colours,
+      breaks = method_levels,
+      labels = method_labels,
+      name = NULL
+    ) +
+    scale_x_continuous(
+      limits = c(0, x_max),
+      breaks = seq(0, x_max, by = 30)
+    ) +
+    scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+    labs(
+      title = plot_title,
+      x = "Day of first recurrence",
+      y = "Probability of treatment failure"
+    ) +
+    theme_bw() +
+    theme(
+      plot.title = ggtext::element_markdown(hjust = 0, size = 18),
+      axis.title.x = element_text(size = 16),
+      axis.title.y = element_text(size = 16),
+      axis.text.x = element_text(size = 16),
+      axis.text.y = element_text(size = 16),
+      legend.text = element_text(size = 15),
+      legend.title = element_text(size = 16)
+    )
+}
+
+#----------------------------
+# 3) OPRA data + plots
+#----------------------------
+opra_method_levels <- c(
+  "Relapse_mean_theta",
+  "Pv3Rs_only_prob_L",
+  "Pv3Rs_ttoe_prob_L"
+)
+
+opra_method_labels <- c(
+  "Time-to-event model only",
+  "Genetic model only",
+  "Combined models"
+)
+
+opra_method_colours <- c(
+  Relapse_mean_theta = "#D55E00",
+  Pv3Rs_only_prob_L  = "#377EB8",
+  Pv3Rs_ttoe_prob_L  = "#4DAF4A"
+)
+
+opra_relapse_df <- prep_relapse_df(
+  OPRA_Pv3Rs_probs_firstevent_allmethods,
+  prob_cols = opra_method_levels,
+  pq_labels = c("No primaquine", "Primaquine")
+)
+
+OPRA_no_pq <- opra_relapse_df %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_relapse_plot(
+  "<b>OPRA</b> - No primaquine",
+  method_levels = opra_method_levels,
+  method_labels = opra_method_labels,
+  method_colours = opra_method_colours,
+  x_max = 300
+)
+
+OPRA_low_pq <- opra_relapse_df %>%
+  filter(PQ_group == "Primaquine") %>%
+make_relapse_plot(
+  "<b>OPRA</b> - Low total-dose primaquine",
+  method_levels = opra_method_levels,
+  method_labels = opra_method_labels,
+  method_colours = opra_method_colours,
+  x_max = 300
+)
+
+#----------------------------
+# 4) IE data + plots
+#----------------------------
+ie_method_levels <- c(
+  "Relapse_mean_theta",
+  "Pv3Rs_only_prob_L_sitePAFs",
+  "Pv3Rs_ttoe_prob_L_sitePAFs"
+)
+
+ie_method_labels <- c(
+  "Time-to-event model only",
+  "Genetic model only",
+  "Combined models"
+)
+
+ie_method_colours <- c(
+  Relapse_mean_theta              = "#D55E00",
+  Pv3Rs_only_prob_L_sitePAFs      = "#377EB8",
+  Pv3Rs_ttoe_prob_L_sitePAFs      = "#4DAF4A"
+)
+
+ie_relapse_df <- prep_relapse_df(
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods,
+  prob_cols = ie_method_levels,
+  pq_labels = c("No primaquine", "Primaquine")
+)
+
+IE_no_pq <- ie_relapse_df %>%
+  filter(PQ_group == "No primaquine") %>%
+make_relapse_plot(
+  "<b>IMPROV Ethiopia</b> - No primaquine",
+  method_levels = ie_method_levels,
+  method_labels = ie_method_labels,
+  method_colours = ie_method_colours,
+  x_max = 360
+)
+
+IE_high_pq <- ie_relapse_df %>%
+  filter(PQ_group == "Primaquine") %>%
+make_relapse_plot(
+  "<b>IMPROV Ethiopia</b> - High total-dose primaquine",
+  method_levels = ie_method_levels,
+  method_labels = ie_method_labels,
+  method_colours = ie_method_colours,
+  x_max = 360
+)
+
+#----------------------------
+# 5) Combine into 2x2 panel
+#----------------------------
+panel_plot <-
+  (OPRA_no_pq | IE_no_pq) /
+  (OPRA_low_pq | IE_high_pq) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+panel_plot
+
+#----------------------------
+# 6) Save
+#----------------------------
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_Pfailure_vs_time_by_Rx.png", plot = panel_plot, width = 18, height = 14, dpi = 300, bg = "white")
+
+
+```
+
+# Make this plot but this time showing the 95%CrI around the TTE estimates
+
+```{r}
+
+#----------------------------
+# 1) Generic prep function
+#----------------------------
+prep_relapse_df_tte <- function(df, prob_cols, pq_labels) {
+  df %>%
+    mutate(
+      PQ_group = factor(PQ, levels = c(0, 1), labels = pq_labels),
+      x_min = pmin(!!!rlang::syms(prob_cols), na.rm = TRUE),
+      x_max = pmax(!!!rlang::syms(prob_cols), na.rm = TRUE)
+    ) %>%
+    select(
+      patientid, sample_id, PQ_group, dayofobs,
+      all_of(prob_cols),
+      Relapse_mean_theta, Relapse_025_theta, Relapse_975_theta,
+      x_min, x_max
+    ) %>%
+    pivot_longer(
+      cols = all_of(prob_cols),
+      names_to = "method",
+      values_to = "prob"
+    ) %>%
+    mutate(
+      method = factor(method, levels = prob_cols),
+      x_plot = dayofobs
+    )
+}
+
+#----------------------------
+# 2) Generic plotting function
+#----------------------------
+make_relapse_plot_tte <- function(df, plot_title, method_levels, method_labels, method_colours, x_max) {
+
+  segment_df <- df %>%
+    group_by(patientid) %>%
+    summarise(
+      dayofobs = first(dayofobs),
+      x_min = first(x_min),
+      x_max = first(x_max),
+      tte_lo = first(Relapse_025_theta),
+      tte_hi = first(Relapse_975_theta),
+      .groups = "drop"
+    ) %>%
+    filter(
+      is.finite(dayofobs),
+      is.finite(x_min),
+      is.finite(x_max),
+      is.finite(tte_lo),
+      is.finite(tte_hi)
+    )
+
+  ggplot() +
+    # TTE uncertainty line
+    geom_segment(
+      data = segment_df,
+      aes(x = dayofobs, xend = dayofobs, y = tte_lo, yend = tte_hi),
+      inherit.aes = FALSE,
+      colour = "#D55E00",
+      linewidth = 1.1,
+      alpha = 0.20
+    ) +
+    # Grey line joining the three method estimates
+    geom_segment(
+      data = segment_df,
+      aes(x = dayofobs, xend = dayofobs, y = x_min, yend = x_max),
+      inherit.aes = FALSE,
+      colour = "grey70",
+      linewidth = 0.4,
+      alpha = 0.6
+    ) +
+    # Dots for genetic + TTE-only
+    geom_point(
+      data = df %>% filter(method != method_levels[3]),
+      aes(x = x_plot, y = prob, colour = method, alpha = method),
+      shape = 16,
+      size = 2,
+      na.rm = TRUE
+    ) +
+    # Cross for combined
+    geom_point(
+      data = df %>% filter(method == method_levels[3]),
+      aes(x = x_plot, y = prob, colour = method, alpha = method),
+      shape = 4,
+      size = 1.5,
+      stroke = 1.1,
+      na.rm = TRUE
+    ) +
+    scale_alpha_manual(
+      values = setNames(c(0.4, 0.5, 0.5), method_levels),
+      guide = "none"
+    ) +
+    scale_colour_manual(
+      values = method_colours,
+      breaks = method_levels,
+      labels = method_labels,
+      name = NULL
+    ) +
+    scale_x_continuous(
+      limits = c(0, x_max),
+      breaks = seq(0, x_max, by = 30)
+    ) +
+    scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+    labs(
+      title = plot_title,
+      x = "Day of first recurrence",
+      y = "Probability of treatment failure"
+    ) +
+    theme_bw() +
+    theme(
+      plot.title = ggtext::element_markdown(hjust = 0, size = 18),
+      axis.title.x = element_text(size = 16),
+      axis.title.y = element_text(size = 16),
+      axis.text.x = element_text(size = 16),
+      axis.text.y = element_text(size = 16),
+      legend.text = element_text(size = 15),
+      legend.title = element_text(size = 16)
+    )
+}
+
+#----------------------------
+# 3) OPRA
+#----------------------------
+opra_method_levels_tte <- c(
+  "Relapse_mean_theta",
+  "Pv3Rs_only_prob_L",
+  "Pv3Rs_ttoe_prob_L"
+)
+
+opra_method_labels_tte <- c(
+  "Time-to-event model only",
+  "Genetic model only",
+  "Combined models"
+)
+
+opra_method_colours_tte <- c(
+  Relapse_mean_theta = "#D55E00",
+  Pv3Rs_only_prob_L  = "#377EB8",
+  Pv3Rs_ttoe_prob_L  = "#4DAF4A"
+)
+
+opra_relapse_df_tte <- prep_relapse_df_tte(
+  OPRA_Pv3Rs_probs_firstevent_allmethods,
+  prob_cols = opra_method_levels_tte,
+  pq_labels = c("No primaquine", "Primaquine")
+)
+
+OPRA_no_pq_tte <- opra_relapse_df_tte %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_relapse_plot_tte(
+    "<b>OPRA</b> - No primaquine",
+    method_levels = opra_method_levels_tte,
+    method_labels = opra_method_labels_tte,
+    method_colours = opra_method_colours_tte,
+    x_max = 300
+  )
+
+OPRA_low_pq_tte <- opra_relapse_df_tte %>%
+  filter(PQ_group == "Primaquine") %>%
+  make_relapse_plot_tte(
+    "<b>OPRA</b> - Low total-dose primaquine",
+    method_levels = opra_method_levels_tte,
+    method_labels = opra_method_labels_tte,
+    method_colours = opra_method_colours_tte,
+    x_max = 300
+  )
+
+#----------------------------
+# 4) IE
+#----------------------------
+ie_method_levels_tte <- c(
+  "Relapse_mean_theta",
+  "Pv3Rs_only_prob_L_sitePAFs",
+  "Pv3Rs_ttoe_prob_L_sitePAFs"
+)
+
+ie_method_labels_tte <- c(
+  "Time-to-event model only",
+  "Genetic model only",
+  "Combined models"
+)
+
+ie_method_colours_tte <- c(
+  Relapse_mean_theta             = "#D55E00",
+  Pv3Rs_only_prob_L_sitePAFs     = "#377EB8",
+  Pv3Rs_ttoe_prob_L_sitePAFs     = "#4DAF4A"
+)
+
+ie_relapse_df_tte <- prep_relapse_df_tte(
+  IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods,
+  prob_cols = ie_method_levels_tte,
+  pq_labels = c("No primaquine", "Primaquine")
+)
+
+IE_no_pq_tte <- ie_relapse_df_tte %>%
+  filter(PQ_group == "No primaquine") %>%
+  make_relapse_plot_tte(
+    "<b>IMPROV Ethiopia</b> - No primaquine",
+    method_levels = ie_method_levels_tte,
+    method_labels = ie_method_labels_tte,
+    method_colours = ie_method_colours_tte,
+    x_max = 360
+  )
+
+IE_high_pq_tte <- ie_relapse_df_tte %>%
+  filter(PQ_group == "Primaquine") %>%
+  make_relapse_plot_tte(
+    "<b>IMPROV Ethiopia</b> - High total-dose primaquine",
+    method_levels = ie_method_levels_tte,
+    method_labels = ie_method_labels_tte,
+    method_colours = ie_method_colours_tte,
+    x_max = 360
+  )
+
+#----------------------------
+# 5) 2x2 panel
+#----------------------------
+panel_plot_tte_uncertainty <-
+  (OPRA_no_pq_tte | IE_no_pq_tte) /
+  (OPRA_low_pq_tte | IE_high_pq_tte) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+panel_plot_tte_uncertainty
+
+#----------------------------
+# 6) Save
+#----------------------------
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_Pfailure_vs_time_by_Rx_TTEuncertainty.png", plot = panel_plot_tte_uncertainty, width = 18, height = 14, dpi = 300, bg = "white")
+
+```
+

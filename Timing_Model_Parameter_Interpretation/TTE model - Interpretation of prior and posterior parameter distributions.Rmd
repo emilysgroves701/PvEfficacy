@@ -1,0 +1,381 @@
+---
+title: "TTE model - Interpretation of prior and posterior parameter distributions"
+author: "Emily Groves"
+date: "2026-10-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load packages
+source('../required_packages.R')
+new.pkg <- pkgs[!(pkgs %in% installed.packages()[, "Package"])]
+if(length(new.pkg) > 0){ # Install using .R script
+  stop('Please run the script Install_and_load_required_packages.R before returning to this script. Thanks.')
+} else{
+  sapply(pkgs, require, character.only = TRUE) # Load all packages
+}
+
+```
+
+# Prior Weibull: Work out the approximate mean time to periodic Rx failure (95%CrI) from the priors we use on the Weibull
+#   - applies to both studies, as we use the same prior distributions on parameters mu and k for both studies
+
+```{r}
+
+# Simulate from the prior distributions for k and μ, then calculate the implied Weibull mean:
+
+set.seed(123)
+
+# Number of prior draws
+n <- 1e6
+
+# Draw from priors
+k  <- rnorm(n, mean = 5, sd = 1)
+mu <- rnorm(n, mean = 45, sd = 10)
+
+# Implied Weibull mean
+mean_time <- mu * gamma(1 + 1/k)
+
+
+## Prior mean and 95% CrI
+
+mean(mean_time) 
+# 41.26509
+
+quantile(mean_time, c(0.025, 0.975)) 
+#   2.5%        97.5% 
+#   23.28441    59.29178 
+
+
+```
+
+# Posterior Weibull: calculate the posterior median and 95%CrI estimates for the mean time to periodic failure
+
+```{r}
+
+### OPRA
+
+# Load the 1000 posterior draws for each parameter
+load("../RData/TimingModel_OPRA/OPRA_firstevent_posterior_parameter_estimates_new3.RData")
+
+## For each of the 1000 posterior draws, calculate the corresponding Weibull mean (i.e. draw 1000 Weibulls, one for each mu and k of each draw, and calculate the mean of the 1000 distributions)
+## Then summarise those 1000 derived means using their median and 2.5th/97.5th percentiles
+
+# Mean time to periodic failure for each posterior draw
+OPRA_mean_periodic_relapse <- 
+  OPRA_firstevent_posterior_parameter_estimates$schiz_scale *
+  gamma(1 + 1 / OPRA_firstevent_posterior_parameter_estimates$schiz_shape)
+
+# Posterior median and 95% CrI of the mean time to periodic failure
+quantile(
+  OPRA_mean_periodic_relapse,
+  probs = c(0.025, 0.5, 0.975)
+)
+#   2.5%      50%       97.5% 
+#   40.18849  45.03016  53.25411 
+
+
+
+### IE
+
+# Load the 1000 posterior draws for each parameter
+load("../RData/TimingModel_IE/IE_firstevent_posterior_parameter_estimates_new3.RData")
+
+## For each of the 1000 posterior draws, calculate the corresponding Weibull mean (i.e. draw 1000 Weibulls, one for each mu and k of each draw, and calculate the mean of the 1000 distributions)
+## Then summarise those 1000 derived means using their median and 2.5th/97.5th percentiles
+
+# Mean time to periodic failure for each posterior draw
+IE_mean_periodic_relapse <- 
+  IE_firstevent_posterior_parameter_estimates$schiz_scale *
+  gamma(1 + 1 / IE_firstevent_posterior_parameter_estimates$schiz_shape)
+
+# Posterior median and 95% CrI of the mean time to periodic failure
+quantile(
+  IE_mean_periodic_relapse,
+  probs = c(0.025, 0.5, 0.975)
+)
+#   2.5%        50%         97.5% 
+#   46.66224    54.85064    61.94699
+
+```
+
+# Relative risk of treatment failure with vs. without PQ - joint interpretation of the logit(p) and and delta 
+# Prior distributions
+
+```{r}
+
+### OPRA v0 - Work out the approximate prior on RR of treatment failure with vs. without PQ from v0 model
+set.seed(1)
+
+n <- 1e6
+
+# draw 1,000,000 values from the prior distributions of each parameter
+logit_p <- rnorm(n, 1, 1)
+delta   <- rnorm(n, -2, 1)
+
+# Convert the baseline log-odds into a probability of treatment failure without primaquine using the inverse-logit transformation:
+#   p0 = logit−1(logit_p)
+p0 <- plogis(logit_p)
+
+# Apply the treatment effect to the baseline log-odds and convert back to a probability:
+#   p1 = logit−1(logit_p+δ)
+# This gives the corresponding probability of treatment failure with primaquine
+p1 <- plogis(logit_p + delta)
+
+RR <- p1 / p0
+
+median(RR)
+# 0.3902403
+quantile(RR, c(0.025, 0.975))
+#   2.5%        97.5% 
+#   0.05239432  0.99270215
+
+
+### Probability of treatment failure without PQ
+median(p0)
+# 0.7311567
+quantile(p0, c(0.025, 0.975))
+# 2.5%        97.5%
+# 0.2768318   0.9509474
+
+### Probability of treatment failure with PQ
+median(p1)
+# 0.2688622
+quantile(p1, c(0.025, 0.975))
+# 2.5%        97.5%
+# 0.02241018  0.85487063
+
+
+### Relative reduction of treatment failure (efficacy)
+efficacy <- 1 - RR
+
+median(efficacy)
+# 0.6097597
+quantile(efficacy, c(0.025, 0.975))
+# 2.5%          97.5%
+# 0.007297846   0.947605678
+
+
+### Odds of failure without PQ, given prior draws of logit_p
+odds0 <- exp(logit_p)
+
+# summarise
+median(odds0)
+quantile(odds0, c(0.025, 0.975))
+
+# odds of failure with PQ, given prior draws of logit_p
+odds1 <- exp(logit_p + delta)
+
+# summarise
+median(odds1)
+quantile(odds1, c(0.025, 0.975))
+
+# Odds ratio
+OR <- exp(delta)
+
+median(OR)
+quantile(OR, c(0.025, 0.975))
+
+
+
+### IE v0 - Work out the approximate prior on RR of treatment failure with vs. without PQ from v0 model
+set.seed(1)
+
+n <- 1e6
+
+logit_p <- rnorm(n, 1, 1)
+delta_IE   <- rnorm(n, -3, 1)
+
+p0_IE <- plogis(logit_p)
+p1_IE <- plogis(logit_p + delta_IE)
+
+RR_IE <- p1_IE / p0_IE
+
+median(RR_IE)
+# 0.1737264
+quantile(RR_IE, c(0.025, 0.975))
+#   2.5%          97.5% 
+#   0.01960223    0.77902346
+
+
+### Probability of treatment failure without PQ
+median(p0_IE)
+# 0.7311567
+quantile(p0_IE, c(0.025, 0.975))
+# 2.5%        97.5%
+# 0.2768318   0.9509474
+
+### Probability of treatment failure with PQ
+median(p1_IE)
+# 0.1191606
+quantile(p1_IE, c(0.025, 0.975))
+# 2.5%          97.5%
+# 0.008362708   0.684239634
+
+
+### Relative reduction of treatment failure (efficacy)
+efficacy_IE <- 1 - RR_IE
+
+median(efficacy_IE)
+# 0.8262736
+quantile(efficacy_IE, c(0.025, 0.975))
+# 2.5%        97.5%
+# 0.2209765   0.9803978
+
+
+### Odds of failure without PQ, given prior draws of logit_p
+odds0_IE <- exp(logit_p)
+
+# summarise
+median(odds0_IE)
+quantile(odds0_IE, c(0.025, 0.975))
+
+# odds of failure with PQ
+odds1_IE <- exp(logit_p + delta_IE)
+
+# summarise
+median(odds1_IE)
+quantile(odds1_IE, c(0.025, 0.975))
+
+# Odds ratio
+OR_IE <- exp(delta_IE)
+
+median(OR_IE)
+quantile(OR_IE, c(0.025, 0.975))
+
+```
+
+# Relative risk of treatment failure with vs. without PQ - joint interpretation of the logit(p) and and delta 
+# Posterior distributions
+
+```{r}
+
+### OPRA v0 - Posterior RR of treatment failure with vs. without PQ
+
+# Extract the paired posterior draws
+logit_p_OPRA <- OPRA_firstevent_posterior_parameter_estimates$logit_p
+delta_OPRA   <- OPRA_firstevent_posterior_parameter_estimates$PQ_effect
+
+# Probability of treatment failure without PQ for each posterior draw
+p0_OPRA <- plogis(logit_p_OPRA)
+quantile(p0_OPRA, c(0.025, 0.5, 0.975))
+# 2.5%        50%         97.5% 
+# 0.5894972   0.7135684   0.8611842 
+
+quantile(logit_p_OPRA, c(0.025, 0.5, 0.975))
+#      2.5%       50%     97.5% 
+# 0.3618872 0.9127786 1.8251610
+
+
+# Probability of treatment failure with PQ for each posterior draw
+p1_OPRA <- plogis(logit_p_OPRA + delta_OPRA)
+
+# Relative risk of treatment failure with vs. without PQ
+RR_OPRA <- p1_OPRA / p0_OPRA
+
+# Posterior median and 95% CrI
+median(RR_OPRA)
+# 0.1493854
+quantile(RR_OPRA, c(0.025, 0.975))
+#   2.5%          97.5% 
+#   0.05659003    0.27033537
+
+
+# Posterior odds of failure without PQ
+odds0_OPRA <- exp(logit_p_OPRA)
+
+median(odds0_OPRA)
+quantile(odds0_OPRA, c(0.025, 0.975))
+
+
+# Posterior odds of failure with PQ
+odds1_OPRA <- exp(logit_p_OPRA + delta_OPRA)
+
+median(odds1_OPRA)
+quantile(odds1_OPRA, c(0.025, 0.975))
+
+
+# Posterior odds ratio of failure with vs. without PQ
+OR_OPRA <- exp(delta_OPRA)
+
+median(OR_OPRA)
+quantile(OR_OPRA, c(0.025, 0.975))
+
+
+
+### IE v0 - Posterior RR of treatment failure with vs. without PQ
+
+# Extract the paired posterior draws
+logit_p_IE <- IE_firstevent_posterior_parameter_estimates$logit_p
+delta_IE   <- IE_firstevent_posterior_parameter_estimates$PQ_effect
+
+# Probability of treatment failure without PQ for each posterior draw
+p0_IE <- plogis(logit_p_IE)
+quantile(p0_IE, c(0.025, 0.5, 0.975))
+# 2.5%        50%         97.5% 
+# 0.5367087   0.6723856   0.8406403 
+
+quantile(logit_p_IE, c(0.025, 0.5, 0.975))
+#      2.5%       50%     97.5% 
+# 0.1470994 0.7189954 1.6630004
+
+
+# Probability of treatment failure with PQ for each posterior draw
+p1_IE <- plogis(logit_p_IE + delta_IE)
+
+# Relative risk of treatment failure with vs. without PQ
+RR_IE <- p1_IE / p0_IE
+
+# Posterior median and 95% CrI
+median(RR_IE)
+# 0.05394891
+quantile(RR_IE, c(0.025, 0.975))
+#   2.5%        97.5% 
+#   0.01797785  0.10639493
+
+
+# Posterior odds of failure without PQ
+odds0_IE <- exp(logit_p_IE)
+
+median(odds0_IE)
+quantile(odds0_IE, c(0.025, 0.975))
+
+
+# Posterior odds of failure with PQ
+odds1_IE <- exp(logit_p_IE + delta_IE)
+
+median(odds1_IE)
+quantile(odds1_IE, c(0.025, 0.975))
+
+
+# Posterior odds ratio of failure with vs. without PQ
+OR_IE <- exp(delta_IE)
+
+median(OR_IE)
+quantile(OR_IE, c(0.025, 0.975))
+
+```
+
+# Parameter q - posterior interpretation
+
+```{r}
+
+# OPRA
+# Probability of periodic failure if it's a Rx failure for each posterior draw
+logit_q_OPRA <- OPRA_firstevent_posterior_parameter_estimates$logit_EarlyL
+q_OPRA <- plogis(logit_q_OPRA)
+quantile(q_OPRA, c(0.025, 0.5, 0.975))
+# 2.5%        50%         97.5% 
+# 0.3151006   0.4670217   0.6542282
+
+# IE
+# Probability of periodic failure if it's a Rx failure for each posterior draw
+logit_q_IE <- IE_firstevent_posterior_parameter_estimates$logit_EarlyL
+q_IE <- plogis(logit_q_IE)
+quantile(q_IE, c(0.025, 0.5, 0.975))
+# 2.5%        50%         97.5% 
+# 0.3867343   0.6040535   0.8168366
+
+```

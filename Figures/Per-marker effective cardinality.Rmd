@@ -1,0 +1,228 @@
+---
+title: "Per-marker effective cardinality"
+author: "Emily Groves"
+date: "2026-08-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+# Use ..._PAF_day0_smallrec data - PAFs estimated on study/site-specific day 0 infections using MOIRE plus 0.0001 frequency for rec-only alleles, then renormalised
+
+load("../RData/Genetic_data/OPRA_PAF_day0_smallrec.RData")
+load("../RData/Genetic_data/IE_AM_PAF_day0_smallrec.RData")
+load("../RData/Genetic_data/IE_MH_PAF_day0_smallrec.RData")
+
+```
+
+# Calculate effective cardinality per-marker for each setting
+
+```{r}
+
+## OPRA
+
+#   - rank markers by effective cardinality, high to low
+OPRA_effective_cardinality <- OPRA_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(
+    K_eff = 1 / sum(freq^2, na.rm = TRUE),
+    n_alleles = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(K_eff)) %>%
+  mutate(rank = row_number())
+
+
+# Summarise per-marker effective cardinality
+OPRA_Keff_summary <- OPRA_effective_cardinality %>%
+  summarise(
+    n_markers = n(),
+    
+    mean_K = mean(K_eff),
+    median_K = median(K_eff),
+    
+    min_K = min(K_eff),
+    q25_K = quantile(K_eff, 0.25),
+    q75_K = quantile(K_eff, 0.75),
+    max_K = max(K_eff),
+    
+    IQR_K = IQR(K_eff),
+    
+    prop_K_gt2 = mean(K_eff >= 2),
+    prop_K_gt3 = mean(K_eff >= 3),
+    prop_K_gt5 = mean(K_eff >= 5)
+  )
+
+
+## Arba Minch
+
+#   - rank by effective cardinality, high to low
+IE_AM_effective_cardinality <- IE_AM_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(
+    K_eff = 1 / sum(freq^2, na.rm = TRUE),
+    n_alleles = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(K_eff)) %>%
+  mutate(rank = row_number())
+
+
+# Summarise per-marker effective cardinality
+IE_AM_Keff_summary <- IE_AM_effective_cardinality %>%
+  summarise(
+    n_markers = n(),
+    
+    mean_K = mean(K_eff),
+    median_K = median(K_eff),
+    
+    min_K = min(K_eff),
+    q25_K = quantile(K_eff, 0.25),
+    q75_K = quantile(K_eff, 0.75),
+    max_K = max(K_eff),
+    
+    IQR_K = IQR(K_eff),
+    
+    prop_K_gt2 = mean(K_eff >= 2),
+    prop_K_gt3 = mean(K_eff >= 3),
+    prop_K_gt5 = mean(K_eff >= 5)
+  )
+
+
+## Metahara
+
+#   - rank by effective cardinality, high to low
+IE_MH_effective_cardinality <- IE_MH_PAF_day0_smallrec %>%
+  group_by(locus) %>%
+  summarise(
+    K_eff = 1 / sum(freq^2, na.rm = TRUE),
+    n_alleles = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(K_eff)) %>%
+  mutate(rank = row_number())
+
+
+# Summarise per-marker effective cardinality
+IE_MH_Keff_summary <- IE_MH_effective_cardinality %>%
+  summarise(
+    n_markers = n(),
+    
+    mean_K = mean(K_eff),
+    median_K = median(K_eff),
+    
+    min_K = min(K_eff),
+    q25_K = quantile(K_eff, 0.25),
+    q75_K = quantile(K_eff, 0.75),
+    max_K = max(K_eff),
+    
+    IQR_K = IQR(K_eff),
+    
+    prop_K_gt2 = mean(K_eff >= 2),
+    prop_K_gt3 = mean(K_eff >= 3),
+    prop_K_gt5 = mean(K_eff >= 5)
+  )
+
+```
+
+# Plot panelled figure of effective cardinality vs. each marker
+
+```{r}
+
+make_keff_plot <- function(df){
+
+  df %>%
+    arrange(locus) %>%
+    mutate(
+      pass = K_eff >= 3,
+      locus = factor(locus, levels = 1:93)
+    ) %>%
+    ggplot(aes(locus, K_eff, fill = pass)) +
+    geom_col(width = 0.85) +
+    geom_hline(yintercept = 3,
+               linetype = "dashed",
+               colour = "grey40") +
+    scale_fill_manual(
+      values = c(
+        `TRUE`  = alpha("#8073AC", 0.65),
+        `FALSE` = alpha("#E69F00", 0.4)
+      ),
+      guide = "none"
+    ) +
+    scale_y_continuous(
+      limits = c(0, 15),
+      breaks = 0:15,
+      expand = c(0, 0)
+    ) +
+    labs(
+      x = NULL,
+      y = "Effective cardinality"
+    ) +
+    theme_bw(base_size = 18) +
+    theme(
+      panel.grid.major.x = element_blank(),
+      axis.text.x = element_text(
+        angle = 90,
+        size = 11,
+        vjust = 0.5,
+        hjust = 1
+      ),
+      axis.ticks.x = element_line(),
+      axis.title = element_text(size = 18),
+      axis.text.y = element_text(size = 11)
+    )
+}
+
+p1 <- make_keff_plot(OPRA_effective_cardinality)
+
+p2 <- make_keff_plot(IE_AM_effective_cardinality)
+
+p3 <- make_keff_plot(IE_MH_effective_cardinality) +
+  labs(x = "Microhaplotype marker")
+
+keff_panel_plot <- (p1 / p2 / p3) +
+  plot_annotation(tag_levels = "a") &
+  theme(
+    plot.tag = element_text(size = 22, face = "bold"),
+    plot.tag.position = c(0, 1)
+  )
+
+keff_panel_plot
+
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/Marker_effective_cardinality.png", plot = keff_panel_plot, width = 13, height = 10, dpi = 300, bg = "white")
+
+```
+

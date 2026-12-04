@@ -1,0 +1,562 @@
+---
+title: "Pv3Rs to TTE-Pv3Rs P(failure) change by TTE prior"
+author: "Emily Groves"
+date: "2026-08-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Load some packages
+library(dplyr)
+library(haven)
+library(tictoc)
+library(Pv3Rs)
+library(moire)
+library(ggplot2)
+library(purrr)
+library(tidyr)
+library(tibble)
+library(scales)
+library(cowplot)
+library(dcifer)
+library(stringr)
+library(forcats)
+library(patchwork)
+library(survival)
+library(broom)
+library(tidyverse)
+library(ggforce)
+library(ggtext)
+library(rstan)
+library(boot)
+
+```
+
+# Load the required data
+
+```{r}
+
+# OPRA
+load("../RData/Genetic_data/OPRA_Pv3Rs_probs_firstevent_allmethods.RData")
+load("../RData/TimingModel_OPRA/MOD0_theta_estimates_OPRA_firstevent_new3.RData")
+
+# IMPROV Ethiopia
+load("../RData/Genetic_data/IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods.RData")
+load("../RData/TimingModel_IE/MOD0_theta_estimates_IE_firstevent_new3.RData")
+
+```
+
+# If the following variables are missing in Pv3Rs_probs_firstevent_allmethods, replace them from MOD0_theta_estimates
+
+```{r}
+
+# Relapse_mean_theta
+# ReInfection_mean_theta
+# dayofobs
+# Relapse_025_theta
+# Relapse_975_theta
+
+
+fill_missing_by_patientid <- function(main_df, mod0_df) {
+
+  mod0_small <- mod0_df %>%
+    distinct(patientid, .keep_all = TRUE) %>%
+    transmute(
+      patientid,
+      Relapse_mean_theta,
+      ReInfection_mean_theta,
+      dayofobs = Time_to_event,
+      Relapse_025_theta,
+      Relapse_975_theta
+    )
+
+  out <- main_df %>%
+    left_join(mod0_small, by = "patientid", suffix = c("", "_mod0")) %>%
+    mutate(
+      Relapse_mean_theta      = coalesce(Relapse_mean_theta, Relapse_mean_theta_mod0),
+      ReInfection_mean_theta  = coalesce(ReInfection_mean_theta, ReInfection_mean_theta_mod0),
+      dayofobs                = coalesce(dayofobs, dayofobs_mod0),
+      Relapse_025_theta       = coalesce(Relapse_025_theta, Relapse_025_theta_mod0),
+      Relapse_975_theta       = coalesce(Relapse_975_theta, Relapse_975_theta_mod0)
+    ) %>%
+    select(-ends_with("_mod0"))
+
+  out
+}
+
+# OPRA
+OPRA_Pv3Rs_probs_firstevent_allmethods <-
+  fill_missing_by_patientid(
+    OPRA_Pv3Rs_probs_firstevent_allmethods,
+    Mod0_ThetaEstimates_OPRA_firstevent
+  )
+
+# IE
+IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods <-
+  fill_missing_by_patientid(
+    IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods,
+    Mod0_ThetaEstimates_IE_firstevent
+  )
+
+```
+
+# Prepare data for genetically-analysable first recurrences (non-missing Pv3Rs outputs)
+
+```{r}
+
+#----------------------------
+# 1) Prepare OPRA data
+#----------------------------
+OPRA_TTE_difference_plot_df <- OPRA_Pv3Rs_probs_firstevent_allmethods %>%
+  filter(
+    !is.na(Relapse_mean_theta),
+    !is.na(Pv3Rs_only_prob_L),
+    !is.na(Pv3Rs_ttoe_prob_L)
+  ) %>%
+  mutate(
+    treatment = case_when(
+      PQ == 0 ~ "No PQ",
+      PQ == 1 ~ "Low-dose PQ",
+      TRUE ~ NA_character_
+    ),
+    TTE_difference =
+      Pv3Rs_only_prob_L - Relapse_mean_theta,
+    Pv3Rs_difference =
+      Pv3Rs_only_prob_L - Pv3Rs_ttoe_prob_L
+  ) %>%
+  filter(!is.na(treatment))
+
+
+#----------------------------
+# 2) Prepare IE data
+#----------------------------
+IE_TTE_difference_plot_df <- IE_Pv3Rs_probs_firstevent_sitePAFs_allmethods %>%
+  filter(
+    !is.na(Relapse_mean_theta),
+    !is.na(Pv3Rs_only_prob_L_sitePAFs),
+    !is.na(Pv3Rs_ttoe_prob_L_sitePAFs)
+  ) %>%
+  mutate(
+    treatment = case_when(
+      PQ == 0 ~ "No PQ",
+      PQ == 1 ~ "High-dose PQ",
+      TRUE ~ NA_character_
+    ),
+    TTE_difference =
+      Pv3Rs_only_prob_L_sitePAFs - Relapse_mean_theta,
+    Pv3Rs_difference =
+      Pv3Rs_only_prob_L_sitePAFs -
+      Pv3Rs_ttoe_prob_L_sitePAFs
+  ) %>%
+  filter(!is.na(treatment))
+
+
+# List the first recurrences where the combined (TTE-Pv3Rs) and Pv3Rs-only P(failure) differ by >0.5
+
+# OPRA
+OPRA_entries_of_interest2 <- OPRA_TTE_difference_plot_df %>%
+  filter(
+    Pv3Rs_difference < -0.5 | Pv3Rs_difference > 0.5
+  )
+
+# IMPROV Ethiopia
+IE_entries_of_interest2 <- IE_TTE_difference_plot_df %>%
+  filter(
+    Pv3Rs_difference < -0.5 | Pv3Rs_difference > 0.5
+  )
+
+OPRA_entries_of_interest2
+IE_entries_of_interest2
+
+```
+
+# Write summary statements
+
+```{r}
+
+# There were ... (.../...) of genetically-analysable first recurrences where the final probability of treatment failure under both models differed by ≥0.50 from the genetic-only model estimate
+
+#----------------------------
+# Summary of large changes from Pv3Rs-only to TTE-Pv3Rs
+#----------------------------
+
+OPRA_n <- nrow(OPRA_TTE_difference_plot_df)
+
+OPRA_Pv3Rs_extreme_n <- sum(
+  abs(OPRA_TTE_difference_plot_df$Pv3Rs_difference) >= 0.5
+)
+
+IE_n <- nrow(IE_TTE_difference_plot_df)
+
+IE_Pv3Rs_extreme_n <- sum(
+  abs(IE_TTE_difference_plot_df$Pv3Rs_difference) >= 0.5
+)
+
+
+# OPRA
+writeLines(
+  paste0(
+    "OPRA: There were ",
+    round(100 * OPRA_Pv3Rs_extreme_n / OPRA_n, 1),
+    "% (", OPRA_Pv3Rs_extreme_n, "/", OPRA_n,
+    ") of genetically-analysable first recurrences where the final probability ",
+    "of treatment failure under both models differed by ≥0.50 from the genetic ",
+    "model-only estimate."
+  )
+)
+
+
+# IMPROV Ethiopia
+writeLines(
+  paste0(
+    "IMPROV Ethiopia: There were ",
+    round(100 * IE_Pv3Rs_extreme_n / IE_n, 1),
+    "% (", IE_Pv3Rs_extreme_n, "/", IE_n,
+    ") of genetically-analysable first recurrences where the final probability ",
+    "of treatment failure under both models differed by ≥0.50 from the genetic ",
+    "model-only estimate."
+  )
+)
+
+
+# Both trials combined
+combined_n <- OPRA_n + IE_n
+combined_Pv3Rs_extreme_n <- OPRA_Pv3Rs_extreme_n + IE_Pv3Rs_extreme_n
+
+writeLines(
+  paste0(
+    "Both trials combined: There were ",
+    round(100 * combined_Pv3Rs_extreme_n / combined_n, 1),
+    "% (", combined_Pv3Rs_extreme_n, "/", combined_n,
+    ") of genetically-analysable first recurrences where the final probability ",
+    "of treatment failure under both models differed by ≥0.50 from the genetic ",
+    "model-only estimate."
+  )
+)
+
+```
+
+# Plot TTE-Pv3Rs minus Pv3Rs vs. TTE minus Pv3Rs
+#   - because the change depends not only on the absolute TTE prior, but the correlation between the absolute TTE prior and the absolute Pv3Rs-only P(failure)
+#   - colour dots pink, grey, or gold according to the absolute TTE P(failure)
+
+```{r}
+
+#===========================================================
+# TTE-Pv3Rs minus Pv3Rs-only P(failure) vs.
+# TTE minus Pv3Rs-only P(failure)
+#
+# Reverse the order of subtraction on both axes
+#
+# a = OPRA - No primaquine
+# b = OPRA - Low-dose primaquine
+# c = IMPROV Ethiopia - No primaquine
+# d = IMPROV Ethiopia - High-dose primaquine
+#===========================================================
+
+#----------------------------
+# 1) Prepare OPRA data
+#----------------------------
+
+OPRA_TTE_difference_reversed_df <-
+  OPRA_TTE_difference_plot_df %>%
+  mutate(
+    TTE_difference_reversed = -TTE_difference,
+    Pv3Rs_difference_reversed = -Pv3Rs_difference,
+    TTE_group2 = factor(
+      case_when(
+        Relapse_mean_theta < 0.1 ~ "Low",
+        Relapse_mean_theta < 0.9 ~ "Middle",
+        TRUE ~ "High"
+      ),
+      levels = c("Low", "Middle", "High")
+    )
+  )
+
+
+#----------------------------
+# 2) Prepare IMPROV Ethiopia data
+#----------------------------
+
+IE_TTE_difference_reversed_df <-
+  IE_TTE_difference_plot_df %>%
+  mutate(
+    TTE_difference_reversed = -TTE_difference,
+    Pv3Rs_difference_reversed = -Pv3Rs_difference,
+    TTE_group2 = factor(
+      case_when(
+        Relapse_mean_theta < 0.1 ~ "Low",
+        Relapse_mean_theta < 0.9 ~ "Middle",
+        TRUE ~ "High"
+      ),
+      levels = c("Low", "Middle", "High")
+    )
+  )
+
+
+#----------------------------
+# 3) Generic plotting function
+#----------------------------
+
+make_TTE_difference_reversed_plot <- function(
+    df,
+    treatment_label,
+    show_x_title = TRUE,
+    show_y_title = TRUE) {
+
+  ggplot(
+    df,
+    aes(
+      x = TTE_difference_reversed,
+      y = Pv3Rs_difference_reversed
+    )
+  ) +
+    geom_rect(
+      xmin = -Inf,
+      xmax = Inf,
+      ymin = -0.5,
+      ymax = 0.5,
+      fill = "grey95",
+      colour = NA
+    ) +
+    geom_hline(
+      yintercept = 0,
+      linetype = "dashed",
+      linewidth = 0.5,
+      colour = "grey50"
+    ) +
+    geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = 0.5,
+      colour = "grey50"
+    ) +
+    geom_point(
+      aes(colour = TTE_group2),
+      size = 2,
+      alpha = 0.75
+    ) +
+    scale_colour_manual(
+      name = NULL,
+      values = c(
+        Low = "#E69F00",
+        Middle = "grey70",
+        High = "#D81B60"
+      ),
+      limits = c("Low", "Middle", "High"),
+      breaks = c("Low", "Middle", "High"),
+      labels = c(
+        "TTE P(failure) <0.1",
+        "0.1 ≤ TTE P(failure) <0.9",
+        "TTE P(failure) ≥0.9"
+      ),
+      drop = FALSE
+    ) +
+    scale_x_continuous(
+      limits = c(-1, 1),
+      breaks = seq(-1, 1, by = 0.25),
+      expand = c(0, 0),
+      name = if (show_x_title) {
+        "TTE P(failure) - Pv3Rs P(failure)"
+      } else {
+        NULL
+      }
+    ) +
+    scale_y_continuous(
+      limits = c(-1, 1),
+      breaks = seq(-1, 1, by = 0.25),
+      expand = c(0, 0),
+      name = if (show_y_title) {
+        "TTE-Pv3Rs P(failure) - Pv3Rs P(failure)"
+      } else {
+        NULL
+      }
+    ) +
+    labs(
+      title = treatment_label
+    ) +
+    theme_classic(base_size = 13) +
+    theme(
+      plot.title = element_text(
+        hjust = 0,
+        face = "plain"
+      ),
+      axis.text = element_text(colour = "black"),
+      axis.title = element_text(colour = "black"),
+      panel.border = element_rect(
+        colour = "black",
+        fill = NA,
+        linewidth = 0.5
+      ),
+      plot.margin = margin(5.5, 12, 5.5, 5.5)
+    )
+}
+
+
+#----------------------------
+# 4) Create the four plots
+#----------------------------
+
+plot_OPRA_noPQ_TTE_difference_reversed <-
+  make_TTE_difference_reversed_plot(
+    OPRA_TTE_difference_reversed_df %>%
+      filter(treatment == "No PQ"),
+    treatment_label = "OPRA - No primaquine"
+  )
+
+plot_OPRA_lowPQ_TTE_difference_reversed <-
+  make_TTE_difference_reversed_plot(
+    OPRA_TTE_difference_reversed_df %>%
+      filter(treatment == "Low-dose PQ"),
+    treatment_label = "OPRA - Low-dose primaquine"
+  )
+
+plot_IE_noPQ_TTE_difference_reversed <-
+  make_TTE_difference_reversed_plot(
+    IE_TTE_difference_reversed_df %>%
+      filter(treatment == "No PQ"),
+    treatment_label = "IMPROV Ethiopia - No primaquine"
+  )
+
+plot_IE_highPQ_TTE_difference_reversed <-
+  make_TTE_difference_reversed_plot(
+    IE_TTE_difference_reversed_df %>%
+      filter(treatment == "High-dose PQ"),
+    treatment_label = "IMPROV Ethiopia - High-dose primaquine"
+  )
+
+
+#----------------------------
+# 5) Add panel labels
+#----------------------------
+
+plot_OPRA_noPQ_TTE_difference_reversed <-
+  plot_OPRA_noPQ_TTE_difference_reversed +
+  labs(tag = "a") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold")
+  )
+
+plot_OPRA_lowPQ_TTE_difference_reversed <-
+  plot_OPRA_lowPQ_TTE_difference_reversed +
+  labs(tag = "b") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold")
+  )
+
+plot_IE_noPQ_TTE_difference_reversed <-
+  plot_IE_noPQ_TTE_difference_reversed +
+  labs(tag = "c") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold")
+  )
+
+plot_IE_highPQ_TTE_difference_reversed <-
+  plot_IE_highPQ_TTE_difference_reversed +
+  labs(tag = "d") +
+  theme(
+    plot.tag = element_text(size = 14, face = "bold")
+  )
+
+
+#----------------------------
+# 6) Create dummy plot for legend
+#----------------------------
+
+legend_df_reversed <- data.frame(
+  TTE_group2 = factor(
+    c("Low", "Middle", "High"),
+    levels = c("Low", "Middle", "High")
+  ),
+  x = c(0, 0, 0),
+  y = c(0, 0, 0)
+)
+
+legend_plot_reversed <- ggplot(
+  legend_df_reversed,
+  aes(x = x, y = y, colour = TTE_group2)
+) +
+  geom_point(size = 2, alpha = 0.75) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "Low" = "#E69F00",
+      "Middle" = "grey70",
+      "High" = "#D81B60"
+    ),
+    breaks = c("Low", "Middle", "High"),
+    labels = c(
+      "TTE P(failure) <0.1",
+      "0.1 ≤ TTE P(failure) <0.9",
+      "TTE P(failure) ≥0.9"
+    )
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12)
+  )
+
+legend_reversed <- cowplot::get_legend(
+  legend_plot_reversed
+)
+
+
+#----------------------------
+# 7) Remove legends from panels
+#----------------------------
+
+p1_reversed <-
+  plot_OPRA_noPQ_TTE_difference_reversed +
+  theme(legend.position = "none")
+
+p2_reversed <-
+  plot_IE_noPQ_TTE_difference_reversed +
+  theme(legend.position = "none")
+
+p3_reversed <-
+  plot_OPRA_lowPQ_TTE_difference_reversed +
+  theme(legend.position = "none")
+
+p4_reversed <-
+  plot_IE_highPQ_TTE_difference_reversed +
+  theme(legend.position = "none")
+
+
+#----------------------------
+# 8) Create 2 x 2 panel
+#----------------------------
+
+panel_reversed <- cowplot::plot_grid(
+  p1_reversed,
+  p2_reversed,
+  p3_reversed,
+  p4_reversed,
+  ncol = 2,
+  align = "hv"
+)
+
+
+#----------------------------
+# 9) Add centred legend underneath
+#----------------------------
+
+plot_Pv3Rs_vs_TTE_difference_reversed <-
+  cowplot::plot_grid(
+    panel_reversed,
+    legend_reversed,
+    ncol = 1,
+    rel_heights = c(1, 0.08)
+  )
+
+plot_Pv3Rs_vs_TTE_difference_reversed
+
+# Save
+#ggsave("../Figures/Saved figures as PNG files/OPRA_IE_TTE-Pv3Rs_Pv3Rs_difference_vs_TTE_Pv3Rs_difference.png", plot = plot_Pv3Rs_vs_TTE_difference_reversed, width = 11, height = 11, dpi = 300, bg = "white")
+
+```
+
