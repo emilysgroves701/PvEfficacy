@@ -10,7 +10,7 @@ The pipeline combines a Bayesian time-to-recurrence model (Stan) adapted from [R
 
 ## Data availability
 
-The clinical trial data are stored on WorldWide Antimalarial Resistance Network (WWARN) servers. De-identified individual participant data are available on application to the WWARN Data Access Committee: please email malariaDAC@iddo.org or complete the [WWARN data access form](https://www.wwarn.org/working-together/sharing-accessing-data/accessing-data). The *P. vivax* microhaplotype reads will be released in the European Nucleotide Archive (ENA) on publication. The bioinformatic pipeline for processing the microhaplotype data is available at [MicroHaps](https://github.com/vivaxgen/MicroHaps).
+The clinical trial data are stored on WorldWide Antimalarial Resistance Network (WWARN) servers. De-identified individual participant data are available on application to the WWARN Data Access Committee: please email malariaDAC@iddo.org or complete the [WWARN data access form](https://www.wwarn.org/working-together/sharing-accessing-data/accessing-data). The *P. vivax* microhaplotype reads will be released in the European Nucleotide Archive (ENA) on publication under the project accession code PRJEB132175. The bioinformatic pipeline for processing the microhaplotype data is available at [MicroHaps](https://github.com/vivaxgen/MicroHaps).
 
 ## Software
 
