@@ -61,4 +61,4 @@ N.B. The OPRA false-failure analysis runs entirely within step 3 (it doesn't req
 
 ## Licence
 
-Released under the CC0 1.0 Universal licence (see `LICENSE`).
+Released under the MIT Licence (see `LICENCE`).
