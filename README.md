@@ -59,6 +59,6 @@ Rscript IE_MH_Pv3Rs_false_failure_discovery.R 001 050
 The input pair lists, per-infection genetic data, and microhaplotype allele frequencies are created by step 3. The chunk outputs are read back in by step 3 when `Run_probs = FALSE`.
 N.B. The OPRA false-failure analysis runs entirely within step 3 (it doesn't require HPC computation).
 
-## Licence
+## License
 
-Released under the MIT Licence (see `LICENCE`).
+Released under the MIT License (see `LICENSE`).
